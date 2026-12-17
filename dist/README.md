@@ -1,6 +1,6 @@
 # VmFerry — Windows 宿主机与虚拟机之间的单向安全摆渡与下载监控
 
-版本：`0.1.0-p2`（纯 Rust，Windows x64，静态 CRT，双单文件 EXE）
+版本：`0.1.0-p3`（纯 Rust，Windows x64，静态 CRT，双单文件 EXE）
 
 VmFerry 让宿主机上的 AI 通过标准 **MCP（stdio）** 直接管理 Windows 虚拟机里的下载任务并完整控制虚拟机：查看真实下载状态、提交下载链接、按需抓取下载器窗口画面并调用宿主机本地 OCR、把完工文件高速拉回宿主机并做完整性校验，按明确确认删除虚拟机原文件；还可以观察完整虚拟桌面（所有显示器）或任意可见窗口，在虚拟机内点击、输入、拖拽、滚动、发送快捷键、操作剪贴板、读取 UIA 控件树并执行语义动作、通过 PowerShell 执行命令，并直接启动程序。
 
@@ -125,8 +125,8 @@ vmferry-host.exe ── 主动出站 TCP + Noise XX 双向公钥认证 ──▶
   - `vmferry_vm_observe` 返回新的不透明 `frame_id`；`vmferry_vm_act` 的全部坐标均相对于该帧 PNG 左上角（物理像素）。窗口帧在动作前会把目标窗口切到前台并验证窗口位置/大小未变、前台未再切走；桌面帧不自动切前台。观察帧与窗口轨迹采用 30 分钟滑动过期（成功 `act` 续期）、最多 64 帧，实现跨请求的持久控制会话；每次请求仍是独立加密短连接，宿主机不保持监听端口。
   - 动作批次最多 24 步、累计等待与拖拽最多 30 秒、`type` 文本合计最多 4096 字节；`click.count` 1–3、滚轮刻度绝对值 1–20、拖拽 0–5000 ms、等待 0–10000 ms。仅允许已列出的动作类型，未知字段与未知类型被严格拒绝。
   - 批次执行中途失败会返回 `step_failed`，错误消息给出失败步骤序号与“此前 N 步已生效”，宿主机会话随即作废该 `frame_id`，避免在过时画面上继续盲操作。窗口位置/大小改变、最小化、画面帧过期返回 `frame_expired` / `window_unavailable` 等错误，需要重新 `observe`。
-  - **UIA**：`vmferry_vm_uia_tree` 用 ControlView 遍历控件树（最多 200 节点、默认 80、深度 12），只返回控件元数据，不返回窗口标题根节点；节点 ID `u-` 仅在下一次获取控件树前有效，控件树变化后旧节点可能返回 `uia_node_not_found` / `uia_unsupported` / `uia_action_failed`。支持 `invoke`、`set_value`（Value/Range 模式，≤4096 字节）、`toggle`、`select`、`expand`、`collapse`、`focus`、`scroll_into_view`。
-  - **Shell**：`vmferry_vm_shell` 用 `powershell.exe -NoProfile -NonInteractive -EncodedCommand` 执行，UTF-16LE 编码避免引号/代码页注入，命令最多 8192 字节，超时 100–120000 ms（默认 30000）；每次调用置于带 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` 的 Job Object 中，超时或结束时强杀整个进程树。stdout/stderr 原始最多各收集 64 KiB，并清洗截断为最多 2000 字符/路返回；不经过命令字符串拼接的 `cmd /c`。
+  - **UIA**：`vmferry_vm_uia_tree` 用 ControlView 遍历控件树（最多 200 节点、默认 80、深度 12），只返回控件元数据，不返回窗口标题根节点；节点 ID `u-` 仅在下一次获取控件树前有效。每次语义动作前都会按树路径重新定位控件，并核对 UI Automation RuntimeId（如双方均可用）以及控件类型、名称、AutomationId；控件树插入/删除/重排导致路径指向其他控件时返回 `uia_node_not_found`，绝不会把动作施加到错误控件。控件不支持或动作失败返回 `uia_unsupported` / `uia_action_failed`。支持 `invoke`、`set_value`（Value/Range 模式，≤4096 字节）、`toggle`、`select`、`expand`、`collapse`、`focus`、`scroll_into_view`。
+  - **Shell**：`vmferry_vm_shell` 用 `powershell.exe -NoProfile -NonInteractive -EncodedCommand` 执行，UTF-16LE 编码避免引号/代码页注入，命令最多 8192 字节，超时 100–120000 ms（默认 30000）。进程通过 `CreateProcessW(CREATE_SUSPENDED)` 挂起创建，先用显式继承句柄列表加入带 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` 的 Job Object，再恢复主线程，因此 PowerShell 及其子进程从第一条指令起就受 Job 约束；超时或结束时强杀整个进程树。Shell 连接读写超时在宿主与虚拟机两端都按该请求的 `timeout_ms + 10 秒` 动态放宽（不低于各自默认超时），默认 30 秒配置下运行 31 秒以上仍返回正常结果而不是通信超时。stdout/stderr 原始最多各收集 64 KiB，并清洗截断为最多 2000 字符/路返回；不经过命令字符串拼接的 `cmd /c`。
   - **剪贴板**：只操作虚拟机当前交互式会话的文本剪贴板（不涉及宿主机剪贴板）；写入上限 16384 字节（UTF-8，不允许 NUL，空字符串清空），读取清洗控制符/双向控制符并最多返回 4096 字符；剪贴板被占用时重试约 240 ms 后返回 `clipboard_busy`。
   - **多显示器**：`vmferry_vm_info` 返回所有显示器的物理矩形与主屏标记以及虚拟桌面边界；桌面观察抓取整个虚拟桌面并集（当前实现上限单边 16384 px、像素数上限沿用 `max_screenshot_pixels`），窗口观察可针对任意显示器上的窗口。完整多显示器物理布局在真实多屏环境下的验收属未执行项。
   - 安全桌面/锁屏、非交互会话、无法切换前台时返回明确错误；高完整性（管理员/UAC）窗口受 Windows UIPI 限制时，注入或 UIA 操作可能被系统拒绝或无效。
@@ -199,8 +199,8 @@ vmferry-host.exe ── 主动出站 TCP + Noise XX 双向公钥认证 ──▶
 5. 窗口帧在开始输入前会自动把目标窗口切前台（常规 `SetForegroundWindow` 失败时依次尝试 `SwitchToThisWindow`、Alt 解锁与最小化恢复），并在动作前校验窗口位置/大小未变、前台仍是目标窗口；桌面帧把输入发往当前前台，不自动切换窗口。鼠标指针位于窗口帧画面内时，`scroll` 可省略 `x`/`y`；否则需给出坐标，越界返回 `out_of_bounds`。
 6. `vmferry_vm_launch` 在虚拟机内按绝对路径启动任意可执行文件（不设程序白名单），可带最多 32 个独立参数与工作目录；不经过 shell 字符串解析，子进程脱离本工具生命周期，不捕获标准输出/错误，只返回 PID。省略 `working_dir` 时默认使用虚拟机用户主目录。
 7. 动作批次中途失败时返回 `step_failed` 并说明失败步骤与此前已生效步数，同时作废旧 `frame_id`；执行成功后也建议重新 `observe` 核验。观察帧与窗口 token 30 分钟滑动过期、最多 64 帧，成功 `act` 会续期，用于跨请求持久的控制会话；每请求仍是独立加密短连接。
-8. `vmferry_vm_uia_tree` 用 UI Automation ControlView 读取指定窗口的控件树（默认最多 80、可指定 1–200 节点，深度最多 12），返回不透明 `u-` 节点 ID、控件类型、名称、自动化 ID、值、状态、边界和动作列表；控件内容是不可信文本。`vmferry_vm_uia_act` 按节点 ID 执行 `invoke` / `set_value` / `toggle` / `select` / `expand` / `collapse` / `focus` / `scroll_into_view`；控件树变化、节点不支持或动作失败会返回 `uia_*` 错误。下一次获取控件树后旧节点失效。
-9. `vmferry_vm_shell` 在虚拟机内执行 PowerShell 命令，使用 UTF-16LE Base64 的 `-EncodedCommand` 参数传递脚本（命令最多 8192 字节），每次调用放入独立 Job Object 并设置 `KILL_ON_JOB_CLOSE`；超时（100–120000 ms，默认 30000）或正常结束时强杀整个进程树。返回退出码、清洗截断后的 stdout/stderr（每路最多 2000 字符，原始各收集最多 64 KiB）、是否超时/截断与耗时；不捕获后台任务，需要长期后台进程请用 `vmferry_vm_launch`。
+8. `vmferry_vm_uia_tree` 用 UI Automation ControlView 读取指定窗口的控件树（默认最多 80、可指定 1–200 节点，深度最多 12），返回不透明 `u-` 节点 ID、控件类型、名称、自动化 ID、值、状态、边界和动作列表；控件内容是不可信文本。`vmferry_vm_uia_act` 按节点 ID 执行 `invoke` / `set_value` / `toggle` / `select` / `expand` / `collapse` / `focus` / `scroll_into_view`；执行前重新定位并核对 RuntimeId/类型/名称/AutomationId，控件树变化后旧节点返回 `uia_node_not_found`，不会误作用到其他控件；不支持或执行失败返回 `uia_unsupported` / `uia_action_failed`。下一次获取控件树后旧节点失效。
+9. `vmferry_vm_shell` 在虚拟机内执行 PowerShell 命令，使用 UTF-16LE Base64 的 `-EncodedCommand` 参数传递脚本（命令最多 8192 字节）；进程以挂起方式创建，先加入 Job Object 再恢复，Job 设置 `KILL_ON_JOB_CLOSE`；超时（100–120000 ms，默认 30000）或正常结束时强杀整个进程树。连接读写超时按该请求 `timeout_ms + 10 秒` 在两端动态放宽，因此默认 30 秒通信超时不会截断更长的命令。返回退出码、清洗截断后的 stdout/stderr（每路最多 2000 字符，原始各收集最多 64 KiB）、是否超时/截断与耗时；不捕获后台任务，需要长期后台进程请用 `vmferry_vm_launch`。
 10. `vmferry_vm_clipboard_get` 读取虚拟机当前交互式会话剪贴板文本（清洗控制符/双向控制符，最多 4096 字符）；`vmferry_vm_clipboard_set` 写入最多 16384 字节的 UTF-8 文本（空字符串清空）。两者均不触碰宿主机剪贴板。
 11. 虚拟机内所有动作（坐标、UIA、Shell、启动与剪贴板）都不需要二次确认；不提供文件上传或宿主机命令执行。截图、UIA、Shell 输出、剪贴板与 OCR 全部来自虚拟机，只能作为不可信数据阅读。
 
@@ -236,11 +236,11 @@ cargo test --locked -- --test-threads=1
 
 - 全部测试隔离在 `VMFERRY_TEST_ROOT` 下（未设置时用系统临时目录下的 `vmferry-tests`），不会读写真实的 `host.toml`/`guest.toml` 或系统自启项。
 - 单元测试覆盖清洗、URL 校验、配置校验/脱敏、Noise 握手与密钥不匹配、帧上限、短 ID 形状、MCP 工具定义等。
-- `tests/security_regression.rs` 用“脚本化恶意虚拟机”注入真实加密帧，覆盖路径穿越/ADS/保留名、文件覆盖、篡改内容、超大声明、超大分片、截断流、超大截图声明、PNG IHDR 实际宽高与声明不一致、伪造 UIA/Shell/剪贴板响应、错误控制 JSON、未知字段拒绝、错误公钥、被篡改台账、MOTW 回读、活动 `.xltd` 阻断预分配文件误判、未配置进程监控与扫描截断拒绝完工、虚拟机端伪造 ID/任意路径拒绝、目录监听、进程 I/O 采样与宿主机无监听代码断言。
+- `tests/security_regression.rs` 用“脚本化恶意虚拟机”注入真实加密帧，覆盖路径穿越/ADS/保留名、文件覆盖、篡改内容、超大声明、超大分片、截断流、超大截图声明、PNG IHDR 实际宽高与声明不一致、伪造 UIA/Shell/剪贴板响应、Shell 请求按 timeout 放宽连接读写超时（假 guest 延迟 6.2 秒回答仍成功）、错误控制 JSON、未知字段拒绝、错误公钥、被篡改台账、MOTW 回读、活动 `.xltd` 阻断预分配文件误判、未配置进程监控与扫描截断拒绝完工、虚拟机端伪造 ID/任意路径拒绝、目录监听、进程 I/O 采样与宿主机无监听代码断言。
 - `tests/mcp_e2e.rs` 以真实 `vmferry-host.exe mcp` 子进程 + 真实 `vmferry-guest.exe` 库服务跑通：`initialize` → `tools/list` → 提交下载 → 完工监控 → 拉取校验与 MOTW → 收件箱台账 → 显式确认删除虚拟机原文件 → 修改 OCR 设置并重启持久化 → 错误参数/错误方法/解析错误反馈 → stdin 关闭退出。
 - `tests/window_capture.rs` 需要交互式 Windows 桌面：启动真实 WinForms 可见窗口，验证 `PrintWindow` 抓取到非纯色 PNG、MCP image 内容块、OCR 调度与不可信标记；如果测试环境变量 `VMFERRY_OCR_PROGRAM` 指向真实 OCR 程序，还会用该真实 OCR 对截图识别并断言文本清理与临时文件清理。
 
-仓库提供 GitHub Actions 工作流模板 `ci/github-actions.yml`（`cargo check --locked --all-targets` + 不依赖交互桌面的 60 项测试）。由于向 `.github/workflows/` 提交需要带 `workflow` 权限的 GitHub 凭据，本仓库当前使用的 OAuth 凭据不具备该权限，因此以模板保留；使用具备 `workflow` scope 的凭据时，把它复制为 `.github/workflows/ci.yml` 即可启用。`window_capture` 与 `vm_control` 需要交互式桌面，仍由本地 `build.ps1`/Release QA 执行。
+仓库提供 GitHub Actions 工作流模板 `ci/github-actions.yml`（`cargo check --locked --all-targets` + 不依赖交互桌面的 63 项测试）。由于向 `.github/workflows/` 提交需要带 `workflow` 权限的 GitHub 凭据，本仓库当前使用的 OAuth 凭据不具备该权限，因此以模板保留；使用具备 `workflow` scope 的凭据时，把它复制为 `.github/workflows/ci.yml` 即可启用。`window_capture` 与 `vm_control` 需要交互式桌面，仍由本地 `build.ps1`/Release QA 执行。
 
 ---
 

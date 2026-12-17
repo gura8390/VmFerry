@@ -160,6 +160,7 @@ struct UiaTarget {
     window_hwnd: usize,
     window_pid: u32,
     path: Vec<u32>,
+    identity: uia::UiaIdentity,
 }
 
 #[derive(Debug, Clone)]
@@ -673,11 +674,12 @@ impl ControlEngine {
             registry.nodes.insert(
                 token,
                 UiaEntry {
-                    target: UiaTarget {
-                        window_hwnd: key.0,
-                        window_pid: key.1,
-                        path: raw.path,
-                    },
+                        target: UiaTarget {
+                            window_hwnd: key.0,
+                            window_pid: key.1,
+                            path: raw.path,
+                            identity: raw.identity,
+                        },
                     last_used: now,
                 },
             );
@@ -711,7 +713,13 @@ impl ControlEngine {
         if desktop::window_geometry(target.window_hwnd, target.window_pid).is_none() {
             return Err(ErrorCode::UiaNodeNotFound);
         }
-        uia::perform_action(target.window_hwnd, &target.path, operation, value)?;
+        uia::perform_action(
+            target.window_hwnd,
+            &target.path,
+            &target.identity,
+            operation,
+            value,
+        )?;
         let mut registry = self.uia.lock().map_err(|_| ErrorCode::Internal)?;
         if let Some(entry) = registry.nodes.get_mut(node_id) {
             entry.last_used = now;

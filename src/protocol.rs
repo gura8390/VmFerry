@@ -50,10 +50,20 @@ pub const MAX_SHELL_COMMAND_BYTES: usize = 8192;
 pub const MIN_SHELL_TIMEOUT_MS: u32 = 100;
 pub const MAX_SHELL_TIMEOUT_MS: u32 = 120_000;
 pub const DEFAULT_SHELL_TIMEOUT_MS: u32 = 30_000;
+/// Shell 命令结束后用于清理进程树、收集输出和发送响应的额外连接超时余量。
+pub const SHELL_IO_GRACE_MS: u32 = 10_000;
 pub const MAX_SHELL_OUTPUT_CHARS: usize = 2000;
 pub const MAX_SHELL_STREAM_BYTES: usize = 65_536;
 pub const MAX_CLIPBOARD_BYTES: usize = 16_384;
 pub const MAX_CLIPBOARD_GET_CHARS: usize = 4096;
+
+/// Shell 请求在宿主机与虚拟机两端必须保持的最小连接读写超时。
+/// 默认 io_timeout_ms=30s 小于最大的 Shell 超时 120s，必须按单个请求动态放宽。
+pub fn shell_wire_timeout_ms(timeout_ms: Option<u32>) -> u32 {
+    timeout_ms
+        .unwrap_or(DEFAULT_SHELL_TIMEOUT_MS)
+        .saturating_add(SHELL_IO_GRACE_MS)
+}
 
 /// 由虚拟机端回传、宿主机按固定中文解释的结构化错误码。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1051,6 +1061,9 @@ mod tests {
         assert!(validate_shell_args("x", None, Some(99)).is_err());
         assert!(validate_shell_args("x", None, Some(MAX_SHELL_TIMEOUT_MS + 1)).is_err());
         assert!(validate_shell_args("x", Some("relative"), None).is_err());
+        assert_eq!(shell_wire_timeout_ms(None), 40_000);
+        assert_eq!(shell_wire_timeout_ms(Some(100)), 10_100);
+        assert_eq!(shell_wire_timeout_ms(Some(120_000)), 130_000);
         let _: GuestRequest = serde_json::from_str(
             r#"{"op":"control","action":{"action":"shell","command":"echo hi","timeout_ms":1000}}"#,
         )

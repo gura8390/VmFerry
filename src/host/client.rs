@@ -15,7 +15,7 @@ use crate::config::HostConfig;
 use crate::crypto::{host_handshake, SecureStream, TransportError};
 use crate::error::AppError;
 use crate::protocol::{
-    is_valid_window_geometry_ok, validate_clipboard_set, validate_control_steps,
+    is_valid_window_geometry_ok, shell_wire_timeout_ms, validate_clipboard_set, validate_control_steps,
     validate_launch_args, validate_shell_args, validate_uia_act, ActOutcome, BlobBegin, BlobEnd,
     ControlAction, ControlInfo, ControlStep, ControlWindowInfo, ErrorPayload, FileBegin, FileEnd,
     Frame, FrameKind, GuestRequest, GuestResponse, MonitorSnapshot, ObserveMeta, ShellOutput,
@@ -468,7 +468,20 @@ impl HostClient {
         &self,
         action: ControlAction,
     ) -> Result<(SecureStream, u32), AppError> {
-        self.open_request(&GuestRequest::Control { action })
+        let shell_timeout = match &action {
+            ControlAction::Shell { timeout_ms, .. } => {
+                Some(shell_wire_timeout_ms(*timeout_ms))
+            }
+            _ => None,
+        };
+        let (stream, req_id) = self.open_request(&GuestRequest::Control { action })?;
+        if let Some(ms) = shell_timeout {
+            let io = Duration::from_millis(self.cfg.io_timeout_ms.max(u64::from(ms)));
+            stream
+                .set_timeouts(Some(io), Some(io))
+                .map_err(|e| AppError::io("设置 Shell 通信超时", &e))?;
+        }
+        Ok((stream, req_id))
     }
 
     pub fn control_capabilities(&self) -> Result<ControlInfo, AppError> {

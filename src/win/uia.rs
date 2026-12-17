@@ -15,6 +15,10 @@ use windows::Win32::UI::Accessibility::{
     UIA_RangeValuePatternId, UIA_ScrollItemPatternId, UIA_SelectionItemPatternId,
     UIA_TogglePatternId, UIA_ValuePatternId,
 };
+use windows_sys::Win32::System::Com::SAFEARRAY;
+use windows_sys::Win32::System::Ole::{
+    SafeArrayDestroy, SafeArrayGetElement, SafeArrayGetLBound, SafeArrayGetUBound,
+};
 
 use crate::protocol::{
     ErrorCode, UiaAction, UiaNodeInfo, UiaRect, MAX_UIA_NODES, MAX_UIA_VALUE_BYTES, UIA_MAX_DEPTH,
@@ -28,7 +32,80 @@ const MAX_VALUE_CHARS: usize = 512;
 
 pub struct RawUiaNode {
     pub path: Vec<u32>,
+    pub identity: UiaIdentity,
     pub info: UiaNodeInfo,
+}
+
+/// 控件在某一时刻的身份快照。路径只表示树中的位置；动作前必须核对身份，
+/// 防止控件树插入/删除/重排后把动作施加到另一个控件上。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UiaIdentity {
+    pub control_type: String,
+    pub name: String,
+    pub automation_id: String,
+    pub runtime_id: Option<Vec<i32>>,
+}
+
+fn element_runtime_id(element: &IUIAutomationElement) -> Option<Vec<i32>> {
+    unsafe {
+        let psa = element.GetRuntimeId().ok()?;
+        if psa.is_null() {
+            return None;
+        }
+        let psa = psa as *const SAFEARRAY;
+        let mut lower: i32 = 0;
+        let mut upper: i32 = 0;
+        let bounds_ok = SafeArrayGetLBound(psa, 1, &mut lower) >= 0
+            && SafeArrayGetUBound(psa, 1, &mut upper) >= 0;
+        let mut ids = Vec::new();
+        if bounds_ok && upper >= lower && (upper - lower) < 64 {
+            for index in lower..=upper {
+                let mut value: i32 = 0;
+                let hr = SafeArrayGetElement(
+                    psa,
+                    &index,
+                    &mut value as *mut i32 as *mut c_void,
+                );
+                if hr < 0 {
+                    ids.clear();
+                    break;
+                }
+                ids.push(value);
+            }
+        }
+        SafeArrayDestroy(psa);
+        if ids.is_empty() {
+            None
+        } else {
+            Some(ids)
+        }
+    }
+}
+
+fn read_identity(element: &IUIAutomationElement) -> UiaIdentity {
+    unsafe {
+        UiaIdentity {
+            control_type: sanitize_untrusted_text(
+                &bstr_text(element.CurrentLocalizedControlType()),
+                MAX_CONTROL_TYPE_CHARS,
+            ),
+            name: sanitize_untrusted_text(&bstr_text(element.CurrentName()), MAX_NAME_CHARS),
+            automation_id: sanitize_untrusted_text(
+                &bstr_text(element.CurrentAutomationId()),
+                MAX_AUTOMATION_ID_CHARS,
+            ),
+            runtime_id: element_runtime_id(element),
+        }
+    }
+}
+
+fn identity_matches(expected: &UiaIdentity, actual: &UiaIdentity) -> bool {
+    if let (Some(expected_id), Some(actual_id)) = (&expected.runtime_id, &actual.runtime_id) {
+        return expected_id == actual_id;
+    }
+    expected.control_type == actual.control_type
+        && expected.name == actual.name
+        && expected.automation_id == actual.automation_id
 }
 
 fn clamp_rect(rect: windows::Win32::Foundation::RECT) -> UiaRect {
@@ -169,6 +246,12 @@ fn describe(element: &IUIAutomationElement, depth: u32, path: Vec<u32>) -> RawUi
         };
     RawUiaNode {
         path,
+        identity: UiaIdentity {
+            control_type: control_type.clone(),
+            name: name.clone(),
+            automation_id: automation_id.clone(),
+            runtime_id: element_runtime_id(element),
+        },
         info: UiaNodeInfo {
             node_id: String::new(),
             depth,
@@ -277,6 +360,7 @@ fn find_element(
     walker: &IUIAutomationTreeWalker,
     window_hwnd: usize,
     path: &[u32],
+    expected: &UiaIdentity,
 ) -> Result<IUIAutomationElement, ErrorCode> {
     if path.is_empty() || path.len() > UIA_MAX_DEPTH {
         return Err(ErrorCode::UiaNodeNotFound);
@@ -296,6 +380,9 @@ fn find_element(
             }
             element = child;
         }
+        if !identity_matches(expected, &read_identity(&element)) {
+            return Err(ErrorCode::UiaNodeNotFound);
+        }
         Ok(element)
     }
 }
@@ -303,6 +390,7 @@ fn find_element(
 pub fn perform_action(
     window_hwnd: usize,
     path: &[u32],
+    identity: &UiaIdentity,
     action: UiaAction,
     value: Option<&str>,
 ) -> Result<(), ErrorCode> {
@@ -318,7 +406,7 @@ pub fn perform_action(
         let walker = automation
             .ControlViewWalker()
             .map_err(|_| ErrorCode::UiaUnavailable)?;
-        let element = find_element(automation, &walker, window_hwnd, path)?;
+        let element = find_element(automation, &walker, window_hwnd, path, identity)?;
         match action {
             UiaAction::Invoke => {
                 let pattern = element
@@ -392,4 +480,39 @@ pub fn perform_action(
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn identity(name: &str, runtime: Option<Vec<i32>>) -> UiaIdentity {
+        UiaIdentity {
+            control_type: "button".into(),
+            name: name.into(),
+            automation_id: String::new(),
+            runtime_id: runtime,
+        }
+    }
+
+    #[test]
+    fn identity_requires_runtime_id_when_both_sides_have_it() {
+        assert!(identity_matches(
+            &identity("A", Some(vec![1, 2])),
+            &identity("B", Some(vec![1, 2]))
+        ));
+        assert!(!identity_matches(
+            &identity("A", Some(vec![1, 2])),
+            &identity("A", Some(vec![1, 3]))
+        ));
+        assert!(!identity_matches(
+            &identity("A", None),
+            &identity("B", None)
+        ));
+        assert!(identity_matches(&identity("A", None), &identity("A", None)));
+        assert!(!identity_matches(
+            &identity("A", Some(vec![1, 2])),
+            &identity("B", None)
+        ));
+    }
 }

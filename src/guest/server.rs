@@ -17,9 +17,9 @@ use crate::config::{is_reparse_attrs, prepare_guest_root, GuestConfig};
 use crate::crypto::{guest_handshake, SecureStream};
 use crate::error::AppError;
 use crate::protocol::{
-    BlobBegin, BlobEnd, ControlAction, DownloadState, ErrorCode, ErrorPayload, FileBegin, FileEnd,
-    FrameKind, GuestRequest, GuestResponse, ObserveMeta, WindowInfo, MAX_CHUNK_PLAINTEXT,
-    MAX_CONTROL_PLAINTEXT, MAX_REQUEST_JSON, PROTOCOL_VERSION,
+    shell_wire_timeout_ms, BlobBegin, BlobEnd, ControlAction, DownloadState, ErrorCode,
+    ErrorPayload, FileBegin, FileEnd, FrameKind, GuestRequest, GuestResponse, ObserveMeta,
+    WindowInfo, MAX_CHUNK_PLAINTEXT, MAX_CONTROL_PLAINTEXT, MAX_REQUEST_JSON, PROTOCOL_VERSION,
 };
 use crate::sanitize::{
     is_valid_downloader_name, is_valid_short_id, random_short_id, truncate_chars, validate_link,
@@ -209,6 +209,16 @@ fn handle_connection(state: &GuestState, stream: TcpStream) {
             return;
         }
     };
+    // Shell 超时默认 30 秒、最长 120 秒，可能超过通用连接读写超时；
+    // 收到 Shell 请求后按该请求的真实超时 + 清理余量放宽本连接，再开始执行。
+    if let GuestRequest::Control {
+        action: ControlAction::Shell { timeout_ms, .. },
+    } = &request
+    {
+        let io =
+            Duration::from_millis(u64::from(shell_wire_timeout_ms(*timeout_ms))).max(IO_TIMEOUT);
+        let _ = secure.set_timeouts(Some(io), Some(io));
+    }
     let result = dispatch(state, &mut secure, req_id, request);
     if let Err(code) = result {
         let _ = send_error(&mut secure, req_id, code);

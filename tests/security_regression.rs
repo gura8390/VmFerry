@@ -1166,6 +1166,41 @@ fn guest_uia_shell_and_clipboard_responses_are_strictly_validated() {
 }
 
 #[test]
+fn shell_request_extends_connection_timeout_beyond_default_io() {
+    let keys = make_keys();
+    let dir = test_dir("sec-shell-wire-timeout");
+    let (addr, join) = scripted_guest(&keys, move |mut s| {
+        let (id, _) = next_request(&mut s);
+        // 默认测试配置 io_timeout_ms=5000；慢于它但远小于请求的 12000ms Shell 超时。
+        std::thread::sleep(Duration::from_millis(6200));
+        send_json(
+            &mut s,
+            FrameKind::ControlJson,
+            id,
+            0,
+            &GuestResponse::ControlShell {
+                output: ShellOutput {
+                    exit_code: Some(0),
+                    stdout: "slow guest ok".into(),
+                    stderr: String::new(),
+                    timed_out: false,
+                    truncated: false,
+                    duration_ms: 6200,
+                },
+            },
+        );
+        let _ = s.recv_frame();
+    });
+    let client = make_client(addr, &dir, &keys);
+    let output = client
+        .control_shell("Write-Output slow", None, Some(12_000))
+        .expect("Shell 请求应按请求超时放宽连接读写超时，而不是在默认 io_timeout_ms 处断开");
+    assert_eq!(output.exit_code, Some(0));
+    assert!(output.stdout.contains("slow guest ok"));
+    join.join().unwrap();
+}
+
+#[test]
 fn monitor_blocks_completion_without_process_config_or_complete_scan() {
     // 1) 未配置任何 process_names/downloaders 时，不接受“无 I/O 监控”的完工判定。
     let keys = make_keys();

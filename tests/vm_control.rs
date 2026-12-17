@@ -117,12 +117,24 @@ $script:dragPanel.Size = New-Object System.Drawing.Size(180, 80)
 $script:dragPanel.BackColor = [System.Drawing.Color]::FromArgb(230, 150, 60)
 $form.Controls.Add($script:dragPanel)
 
+$script:mutateButton = New-Object System.Windows.Forms.Button
+$script:mutateButton.Location = New-Object System.Drawing.Point(20, 300)
+$script:mutateButton.Size = New-Object System.Drawing.Size(220, 42)
+$script:mutateButton.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 12)
+$script:mutateButton.Text = '移除文本框'
+$form.Controls.Add($script:mutateButton)
+
 function Save-State([string]$evt) {
     try {
         $text = "INIT=1`nEVENT=$evt`nCOUNT=$script:count`nTEXT=$($script:textBox.Text)`nRIGHT=$script:right`nSCROLL_DELTA=$script:scrollDelta`nDRAG_X=$script:dragX`nDRAG_Y=$script:dragY`nDRAG_MOVES=$script:dragMoves`n"
         [IO.File]::WriteAllText($StateFile, $text, $utf8)
     } catch {}
 }
+
+$script:mutateButton.Add_Click({
+    $form.Controls.Remove($script:textBox)
+    Save-State 'mutated'
+})
 
 $script:button.Add_Click({
     $script:count = $script:count + 1
@@ -872,6 +884,56 @@ fn vm_control_full_desktop_flow_without_allowlist() {
     );
     assert_eq!(err.value["error"]["code"], "unknown_id");
 
+    // 树结构变化后的路径复用必须被身份校验拒绝：移除文本框使旧路径指向另一个控件。
+    let tree3 = mcp.tool(
+        "vmferry_vm_uia_tree",
+        json!({"window_id": main_id, "max_nodes": 200}),
+    );
+    let nodes3 = tree3.value["nodes"].as_array().unwrap();
+    let stale_textbox_id = nodes3
+        .iter()
+        .find(|n| {
+            n["actions"]
+                .as_array()
+                .map(|a| a.iter().any(|v| v == "set_value"))
+                .unwrap_or(false)
+        })
+        .expect("重排前仍有支持 set_value 的文本框")["node_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mutate_node = nodes3
+        .iter()
+        .find(|n| {
+            n["name"] == "移除文本框"
+                && n["actions"]
+                    .as_array()
+                    .map(|a| a.iter().any(|v| v == "invoke"))
+                    .unwrap_or(false)
+        })
+        .expect("UIA 控件树缺少移除文本框按钮");
+    let mutate_result = mcp.tool(
+        "vmferry_vm_uia_act",
+        json!({"node_id": mutate_node["node_id"], "action": "invoke"}),
+    );
+    assert_eq!(mutate_result.value["action"], "invoke");
+    let mutated = wait_state(&state_file, Duration::from_secs(6), |s| {
+        s.get("EVENT").map(|v| v == "mutated").unwrap_or(false)
+    });
+    assert_eq!(mutated.get("COUNT").map(String::as_str), Some("4"));
+    assert_eq!(
+        mutated.get("TEXT").map(String::as_str),
+        Some("UIA 自动填值 88")
+    );
+    let err = mcp.tool_err(
+        "vmferry_vm_uia_act",
+        json!({"node_id": stale_textbox_id, "action": "set_value", "value": "must not apply"}),
+    );
+    assert_eq!(
+        err.value["error"]["code"], "uia_node_not_found",
+        "控件树结构变化后旧路径不得施加到其它控件"
+    );
+
     // Shell：编码命令、UTF-8 输出、退出码、stderr 与超时强杀。
     let shell = mcp.tool(
         "vmferry_vm_shell",
@@ -929,6 +991,61 @@ fn vm_control_full_desktop_flow_without_allowlist() {
     );
     assert_eq!(err.value["error"]["code"], "invalid_argument");
 
+    // 命令执行时间必须超过默认连接 I/O 30 秒（本测试宿主 io_timeout_ms=5s），
+    // 两端应按该请求的 Shell 超时放宽连接超时，返回正常结果而不是通信超时。
+    let long_shell = mcp.tool(
+        "vmferry_vm_shell",
+        json!({
+            "command": "Start-Sleep -Milliseconds 31000; Write-Output 'long shell ok'",
+            "timeout_ms": 36000
+        }),
+    );
+    assert_eq!(long_shell.value["exit_code"], 0);
+    assert_eq!(long_shell.value["timed_out"], false);
+    assert!(long_shell.value["stdout"]
+        .as_str()
+        .unwrap()
+        .contains("long shell ok"));
+    assert!(long_shell.value["duration_ms"].as_u64().unwrap() >= 31_000);
+
+    // 子进程必须在挂起状态加入 Job 后再恢复；超时与正常结束都应终止后台进程树。
+    let escaped_timeout_marker = dir.join("escaped-timeout-marker.txt");
+    let escaped_timeout = escaped_timeout_marker
+        .to_string_lossy()
+        .replace('\'', "''");
+    let command = format!(
+        "Start-Process -FilePath cmd.exe -ArgumentList '/c ping -n 4 127.0.0.1 > nul & echo escaped > \"{escaped_timeout}\"' -WindowStyle Hidden; Start-Sleep -Seconds 5"
+    );
+    let job_timeout = mcp.tool(
+        "vmferry_vm_shell",
+        json!({"command": command, "timeout_ms": 1200}),
+    );
+    assert_eq!(job_timeout.value["timed_out"], true);
+    std::thread::sleep(Duration::from_millis(3800));
+    assert!(
+        !escaped_timeout_marker.exists(),
+        "Shell 超时后后台子进程逃逸出 Job 对象"
+    );
+
+    let escaped_close_marker = dir.join("escaped-close-marker.txt");
+    let escaped_close = escaped_close_marker
+        .to_string_lossy()
+        .replace('\'', "''");
+    let command = format!(
+        "Start-Process -FilePath cmd.exe -ArgumentList '/c ping -n 3 127.0.0.1 > nul & echo escaped > \"{escaped_close}\"' -WindowStyle Hidden"
+    );
+    let job_close = mcp.tool(
+        "vmferry_vm_shell",
+        json!({"command": command, "timeout_ms": 10000}),
+    );
+    assert_eq!(job_close.value["exit_code"], 0);
+    assert_eq!(job_close.value["timed_out"], false);
+    std::thread::sleep(Duration::from_millis(2600));
+    assert!(
+        !escaped_close_marker.exists(),
+        "Shell 正常结束后后台子进程未被 Job 关闭清理"
+    );
+
     // 虚拟机剪贴板：读取旧文本，写入 Unicode 文本、读回、清空并恢复。
     let previous = mcp.tool("vmferry_vm_clipboard_get", json!({}));
     let previous_text = previous.value["text"].as_str().unwrap().to_string();
@@ -967,7 +1084,7 @@ fn vm_control_full_desktop_flow_without_allowlist() {
     assert!(status.value["counters"]["control_window_lists"].as_u64().unwrap() >= 2);
     assert!(status.value["counters"]["control_uia_trees"].as_u64().unwrap() >= 2);
     assert!(status.value["counters"]["control_uia_actions"].as_u64().unwrap() >= 2);
-    assert_eq!(status.value["counters"]["control_shells"], 3);
+    assert_eq!(status.value["counters"]["control_shells"], 6);
     assert!(status.value["counters"]["control_clipboard_gets"].as_u64().unwrap() >= 3);
     assert!(status.value["counters"]["control_clipboard_sets"].as_u64().unwrap() >= 3);
     assert_eq!(mcp.finish().success(), true);

@@ -1,30 +1,47 @@
 //! 虚拟机内 PowerShell 命令执行：Job Object 约束进程树、超时强杀、有界输出捕获。
+//!
+//! 进程通过 `CreateProcessW(CREATE_SUSPENDED)` 创建，先加入 Job Object 再恢复主线程，
+//! 因此 PowerShell 及其子进程从第一条指令起就受 Job 约束，不存在“先启动、后加入”的逃逸窗口。
 
-use std::ffi::c_void;
+use std::ffi::{c_void, OsStr};
+use std::fs::File;
 use std::io::Read;
-use std::os::windows::io::AsRawHandle;
-use std::os::windows::process::CommandExt;
-use std::path::PathBuf;
-use std::process::{ChildStderr, ChildStdout, Command, Stdio};
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::io::{FromRawHandle, RawHandle};
+use std::path::{Path, PathBuf};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, SetHandleInformation, GENERIC_READ, HANDLE, HANDLE_FLAG_INHERIT,
+    INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
+use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+};
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
     SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
+use windows_sys::Win32::System::Pipes::CreatePipe;
+use windows_sys::Win32::System::Threading::{
+    CreateProcessW, DeleteProcThreadAttributeList, GetExitCodeProcess,
+    InitializeProcThreadAttributeList, ResumeThread, TerminateProcess, UpdateProcThreadAttribute,
+    WaitForSingleObject, CREATE_NO_WINDOW, CREATE_SUSPENDED, EXTENDED_STARTUPINFO_PRESENT,
+    LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+    STARTF_USESHOWWINDOW, STARTF_USESTDHANDLES, STARTUPINFOEXW,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
 use crate::protocol::{
     validate_shell_args, ErrorCode, ShellOutput, DEFAULT_SHELL_TIMEOUT_MS, MAX_SHELL_OUTPUT_CHARS,
     MAX_SHELL_STREAM_BYTES,
 };
 use crate::sanitize::sanitize_untrusted_text;
-
-const CREATE_NO_WINDOW_FLAG: u32 = 0x0800_0000;
 
 struct JobHandle(HANDLE);
 
@@ -36,6 +53,254 @@ impl Drop for JobHandle {
             }
         }
     }
+}
+
+/// 拥有一个内核句柄；转为 `File` 后由 `File` 负责关闭。
+struct OwnedHandle(HANDLE);
+
+impl OwnedHandle {
+    fn new(handle: HANDLE) -> Option<Self> {
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            None
+        } else {
+            Some(Self(handle))
+        }
+    }
+
+    fn raw(&self) -> HANDLE {
+        self.0
+    }
+
+    fn into_file(self) -> File {
+        let handle = self.0;
+        std::mem::forget(self);
+        unsafe { File::from_raw_handle(handle as RawHandle) }
+    }
+}
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+/// 进程/线程属性列表必须在 `DeleteProcThreadAttributeList` 中释放。
+struct AttributeList(LPPROC_THREAD_ATTRIBUTE_LIST);
+
+impl Drop for AttributeList {
+    fn drop(&mut self) {
+        unsafe {
+            DeleteProcThreadAttributeList(self.0);
+        }
+    }
+}
+
+fn wide_null(value: &OsStr) -> Vec<u16> {
+    value.encode_wide().chain(std::iter::once(0)).collect()
+}
+
+/// 按 Windows 命令行解析规则转义并追加一个参数（含首尾引号）。
+fn push_quoted_arg(command_line: &mut Vec<u16>, arg: &str) {
+    if !command_line.is_empty() {
+        command_line.push(b' ' as u16);
+    }
+    command_line.push(b'"' as u16);
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        match ch {
+            '\\' => {
+                backslashes += 1;
+                command_line.push(b'\\' as u16);
+            }
+            '"' => {
+                // 引号前的反斜杠已经写入 backslashes 个；再补 n+1 个，总计 2n+1。
+                for _ in 0..=backslashes {
+                    command_line.push(b'\\' as u16);
+                }
+                command_line.push(b'"' as u16);
+                backslashes = 0;
+            }
+            _ => {
+                for _ in 0..backslashes {
+                    command_line.push(b'\\' as u16);
+                }
+                backslashes = 0;
+                let mut units = [0u16; 2];
+                for unit in ch.encode_utf16(&mut units).iter() {
+                    command_line.push(*unit);
+                }
+            }
+        }
+    }
+    // 结束引号前的尾随反斜杠必须翻倍。
+    for _ in 0..backslashes {
+        command_line.push(b'\\' as u16);
+    }
+    command_line.push(b'"' as u16);
+}
+
+fn create_inheritable_pipe(
+    sa: &SECURITY_ATTRIBUTES,
+) -> Result<(OwnedHandle, OwnedHandle), ErrorCode> {
+    let mut read: HANDLE = std::ptr::null_mut();
+    let mut write: HANDLE = std::ptr::null_mut();
+    let ok = unsafe { CreatePipe(&mut read, &mut write, sa, 0) };
+    if ok == 0 {
+        return Err(ErrorCode::ShellFailed);
+    }
+    let read = OwnedHandle::new(read);
+    let write = OwnedHandle::new(write);
+    match (read, write) {
+        (Some(read), Some(write)) => Ok((read, write)),
+        _ => Err(ErrorCode::ShellFailed),
+    }
+}
+
+/// 创建挂起的进程并先加入 Job，再恢复其主线程，最后返回进程句柄与 stdout/stderr 读端。
+fn spawn_suspended_in_job(
+    job: HANDLE,
+    program: &Path,
+    args: &[String],
+    working_dir: Option<&str>,
+) -> Result<(OwnedHandle, File, File), ErrorCode> {
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: std::ptr::null_mut(),
+        bInheritHandle: 1,
+    };
+
+    let (stdout_read, stdout_write) = create_inheritable_pipe(&sa)?;
+    let (stderr_read, stderr_write) = create_inheritable_pipe(&sa)?;
+    for read_handle in [stdout_read.raw(), stderr_read.raw()] {
+        if unsafe { SetHandleInformation(read_handle, HANDLE_FLAG_INHERIT, 0) } == 0 {
+            return Err(ErrorCode::ShellFailed);
+        }
+    }
+    let nul_name: Vec<u16> = "NUL\0".encode_utf16().collect();
+    let stdin_raw = unsafe {
+        CreateFileW(
+            nul_name.as_ptr(),
+            GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            &sa,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            std::ptr::null_mut(),
+        )
+    };
+    let stdin = OwnedHandle::new(stdin_raw).ok_or(ErrorCode::ShellFailed)?;
+
+    let mut command_line: Vec<u16> = Vec::new();
+    push_quoted_arg(&mut command_line, &program.to_string_lossy());
+    for arg in args {
+        push_quoted_arg(&mut command_line, arg);
+    }
+    command_line.push(0);
+    let application_name = wide_null(program.as_os_str());
+    let current_directory = working_dir.map(|dir| wide_null(OsStr::new(dir)));
+
+    let mut attribute_size: usize = 0;
+    unsafe {
+        InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut attribute_size);
+    }
+    if attribute_size == 0 {
+        return Err(ErrorCode::ShellFailed);
+    }
+    let mut attribute_buffer = vec![0u8; attribute_size];
+    let attribute_list = attribute_buffer.as_mut_ptr() as LPPROC_THREAD_ATTRIBUTE_LIST;
+    if unsafe { InitializeProcThreadAttributeList(attribute_list, 1, 0, &mut attribute_size) } == 0
+    {
+        return Err(ErrorCode::ShellFailed);
+    }
+    let attribute_guard = AttributeList(attribute_list);
+    let mut inherited_handles: [HANDLE; 3] = [stdin.raw(), stdout_write.raw(), stderr_write.raw()];
+    let updated = unsafe {
+        UpdateProcThreadAttribute(
+            attribute_guard.0,
+            0,
+            PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+            inherited_handles.as_mut_ptr() as *const c_void,
+            std::mem::size_of_val(&inherited_handles),
+            std::ptr::null_mut(),
+            std::ptr::null(),
+        )
+    };
+    if updated == 0 {
+        return Err(ErrorCode::ShellFailed);
+    }
+
+    let mut startup: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
+    startup.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
+    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    startup.StartupInfo.wShowWindow = SW_HIDE as u16;
+    startup.StartupInfo.hStdInput = stdin.raw();
+    startup.StartupInfo.hStdOutput = stdout_write.raw();
+    startup.StartupInfo.hStdError = stderr_write.raw();
+    startup.lpAttributeList = attribute_guard.0;
+
+    let mut process_info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+    let created = unsafe {
+        CreateProcessW(
+            application_name.as_ptr(),
+            command_line.as_mut_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            1,
+            CREATE_NO_WINDOW | CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT,
+            std::ptr::null(),
+            current_directory
+                .as_ref()
+                .map_or(std::ptr::null(), |dir| dir.as_ptr()),
+            &startup.StartupInfo,
+            &mut process_info,
+        )
+    };
+    if created == 0 {
+        return Err(ErrorCode::ShellFailed);
+    }
+    let process = OwnedHandle::new(process_info.hProcess);
+    let thread = OwnedHandle::new(process_info.hThread);
+    let (process, thread) = match (process, thread) {
+        (Some(process), Some(thread)) => (process, thread),
+        (process, thread) => {
+            if let Some(thread) = thread {
+                drop(thread);
+            }
+            if let Some(process) = process {
+                unsafe {
+                    TerminateProcess(process.raw(), 1);
+                }
+                drop(process);
+            }
+            return Err(ErrorCode::ShellFailed);
+        }
+    };
+
+    // 子进程已继承自己的句柄；父进程立即关闭写端/NUL，避免管道 EOF 被延迟。
+    drop(stdin);
+    drop(stdout_write);
+    drop(stderr_write);
+
+    // 关键顺序：进程仍挂起时先加入 Job，只有成功后才允许执行第一条用户态指令。
+    let assigned = unsafe { AssignProcessToJobObject(job, process.raw()) };
+    if assigned == 0 {
+        unsafe {
+            TerminateProcess(process.raw(), 1);
+        }
+        return Err(ErrorCode::ShellFailed);
+    }
+    if unsafe { ResumeThread(thread.raw()) } == u32::MAX {
+        unsafe {
+            TerminateJobObject(job, 1);
+        }
+        return Err(ErrorCode::ShellFailed);
+    }
+    drop(thread);
+    Ok((process, stdout_read.into_file(), stderr_read.into_file()))
 }
 
 fn spawn_reader<R: Read + Send + 'static>(mut reader: R) -> JoinHandle<(Vec<u8>, bool)> {
@@ -103,6 +368,14 @@ pub fn run_shell(
     );
     let utf16: Vec<u8> = script.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
     let encoded = BASE64.encode(utf16);
+    let args: Vec<String> = vec![
+        "-NoProfile".into(),
+        "-NonInteractive".into(),
+        "-ExecutionPolicy".into(),
+        "Bypass".into(),
+        "-EncodedCommand".into(),
+        encoded,
+    ];
 
     let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
     if job.is_null() {
@@ -123,69 +396,52 @@ pub fn run_shell(
         return Err(ErrorCode::ShellFailed);
     }
 
-    let mut cmd = Command::new(program);
-    cmd.args([
-        "-NoProfile",
-        "-NonInteractive",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-EncodedCommand",
-    ])
-    .arg(&encoded)
-    .stdin(Stdio::null())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped())
-    .creation_flags(CREATE_NO_WINDOW_FLAG);
-    if let Some(dir) = working_dir {
-        cmd.current_dir(dir);
-    }
     let started = Instant::now();
-    let mut child = cmd.spawn().map_err(|_| ErrorCode::ShellFailed)?;
-    let assigned = unsafe { AssignProcessToJobObject(job.0, child.as_raw_handle() as HANDLE) };
-    if assigned == 0 {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(ErrorCode::ShellFailed);
-    }
-    let stdout_pipe: ChildStdout = child.stdout.take().ok_or(ErrorCode::ShellFailed)?;
-    let stderr_pipe: ChildStderr = child.stderr.take().ok_or(ErrorCode::ShellFailed)?;
-    let stdout_reader = spawn_reader(stdout_pipe);
-    let stderr_reader = spawn_reader(stderr_pipe);
+    let (process, stdout_file, stderr_file) =
+        spawn_suspended_in_job(job.0, &program, &args, working_dir)?;
+    let stdout_reader = spawn_reader(stdout_file);
+    let stderr_reader = spawn_reader(stderr_file);
 
     let timeout = Duration::from_millis(u64::from(timeout_ms));
     let mut timed_out = false;
     let mut wait_error = false;
     let mut exit_code: Option<i32> = None;
     loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                exit_code = status.code();
+        match unsafe { WaitForSingleObject(process.raw(), 0) } {
+            WAIT_OBJECT_0 => {
+                let mut code: u32 = 0;
+                if unsafe { GetExitCodeProcess(process.raw(), &mut code) } == 0 {
+                    wait_error = true;
+                } else {
+                    exit_code = Some(code as i32);
+                }
                 break;
             }
-            Ok(None) => {
+            WAIT_TIMEOUT => {
                 if started.elapsed() >= timeout {
                     timed_out = true;
                     unsafe {
                         TerminateJobObject(job.0, 1);
                     }
-                    let _ = child.wait();
+                    let _ = unsafe { WaitForSingleObject(process.raw(), 5000) };
                     exit_code = None;
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(15));
             }
-            Err(_) => {
+            _ => {
                 wait_error = true;
                 unsafe {
                     TerminateJobObject(job.0, 1);
                 }
-                let _ = child.wait();
+                let _ = unsafe { WaitForSingleObject(process.raw(), 5000) };
                 break;
             }
         }
     }
     // 关闭 Job 会终止仍持有输出管道的后台子进程，随后读取线程才能结束。
     drop(job);
+    drop(process);
     let (out_bytes, out_trunc) = collect_reader(stdout_reader);
     let (err_bytes, err_trunc) = collect_reader(stderr_reader);
     if wait_error {
@@ -201,4 +457,28 @@ pub fn run_shell(
         truncated: stdout_trimmed || stderr_trimmed,
         duration_ms: started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn quoted(arg: &str) -> String {
+        let mut units = Vec::new();
+        push_quoted_arg(&mut units, arg);
+        String::from_utf16(&units).unwrap()
+    }
+
+    #[test]
+    fn windows_argument_quoting_handles_quotes_and_backslashes() {
+        assert_eq!(quoted("plain"), "\"plain\"");
+        assert_eq!(quoted("a b"), "\"a b\"");
+        assert_eq!(quoted("a\"b"), "\"a\\\"b\"");
+        assert_eq!(quoted("a\\\"b"), "\"a\\\\\\\"b\"");
+        assert_eq!(quoted("trail\\"), "\"trail\\\\\"");
+        let mut line = Vec::new();
+        push_quoted_arg(&mut line, "one");
+        push_quoted_arg(&mut line, "two");
+        assert_eq!(String::from_utf16(&line).unwrap(), "\"one\" \"two\"");
+    }
 }
