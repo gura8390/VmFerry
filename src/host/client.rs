@@ -15,10 +15,12 @@ use crate::config::HostConfig;
 use crate::crypto::{host_handshake, SecureStream, TransportError};
 use crate::error::AppError;
 use crate::protocol::{
-    is_valid_window_geometry_ok, BlobBegin, BlobEnd, ErrorPayload, FileBegin, FileEnd, Frame,
-    FrameKind, GuestRequest, GuestResponse, MonitorSnapshot, WindowInfo, MAX_CONTROL_PLAINTEXT,
-    MAX_ERROR_JSON, MAX_LIST_ENTRIES_HARD_LIMIT, MAX_META_JSON, MAX_REQUEST_JSON,
-    MAX_SCREENSHOT_BYTES_HARD_LIMIT,
+    is_valid_window_geometry_ok, validate_control_steps, validate_launch_args, ActOutcome,
+    BlobBegin, BlobEnd, ControlAction, ControlInfo, ControlStep, ControlWindowInfo, ErrorPayload,
+    FileBegin, FileEnd, Frame, FrameKind, GuestRequest, GuestResponse, MonitorSnapshot,
+    ObserveMeta, WindowInfo, MAX_CONTROL_PLAINTEXT, MAX_CONTROL_SECONDS, MAX_CONTROL_STEPS,
+    MAX_CONTROL_TEXT_BYTES, MAX_ERROR_JSON, MAX_LIST_ENTRIES_HARD_LIMIT, MAX_META_JSON,
+    MAX_REQUEST_JSON, MAX_SCREENSHOT_BYTES_HARD_LIMIT,
 };
 use crate::sanitize::{
     constant_time_eq, is_sha256_hex, is_valid_downloader_name, is_valid_short_id,
@@ -81,6 +83,12 @@ pub struct CaptureBlob {
     pub width: u32,
     pub height: u32,
     pub sha256: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ControlObservation {
+    pub blob: CaptureBlob,
+    pub meta: ObserveMeta,
 }
 
 #[derive(Debug, Clone)]
@@ -321,14 +329,13 @@ impl HostClient {
         Ok(out)
     }
 
-    pub fn capture(&self, remote_window_id: &str) -> Result<CaptureBlob, AppError> {
-        if !is_valid_short_id(remote_window_id, "w") {
-            return Err(AppError::invalid("window_id 不是有效的窗口短 ID"));
-        }
-        let (mut stream, req_id) = self.open_request(&GuestRequest::Capture {
-            window_id: remote_window_id.to_string(),
-        })?;
-        let first = Self::recv_frame(&mut stream)?;
+    /// 读取 BlobBegin/BlobChunk/BlobEnd 图片流；返回已验证的 PNG 数据与可选的桌面观察元数据。
+    fn read_png_blob(
+        &self,
+        stream: &mut SecureStream,
+        req_id: u32,
+    ) -> Result<(CaptureBlob, Option<ObserveMeta>), AppError> {
+        let first = Self::recv_frame(stream)?;
         Self::check_frame_id(&first, req_id)?;
         if first.kind == FrameKind::Error {
             return Err(Self::parse_guest_error(&first.payload));
@@ -345,19 +352,20 @@ impl HostClient {
             || !is_sha256_hex(&begin.sha256)
             || begin.image_width == 0
             || begin.image_height == 0
-            || begin.image_width > 8192
-            || begin.image_height > 8192
+            || begin.image_width > 16_384
+            || begin.image_height > 16_384
             || u64::from(begin.image_width) * u64::from(begin.image_height)
                 > crate::protocol::MAX_SCREENSHOT_PIXELS_HARD_LIMIT
         {
             return Err(protocol_error("图片开始帧的元数据不合法或超过上限"));
         }
         let declared_hash = begin.sha256.to_ascii_lowercase();
+        let control = begin.control.clone();
         let mut data: Vec<u8> = Vec::with_capacity((begin.size as usize).min(1024 * 1024));
         let mut hasher = Sha256::new();
         let mut expected_seq: u32 = 1;
         loop {
-            let frame = Self::recv_frame(&mut stream)?;
+            let frame = Self::recv_frame(stream)?;
             Self::check_frame_id(&frame, req_id)?;
             match frame.kind {
                 FrameKind::BlobChunk => {
@@ -395,16 +403,200 @@ impl HostClient {
                             "窗口截图数据校验失败或不是有效 PNG，已丢弃",
                         ));
                     }
-                    return Ok(CaptureBlob {
-                        png: data,
-                        width: begin.image_width,
-                        height: begin.image_height,
-                        sha256: computed,
-                    });
+                    return Ok((
+                        CaptureBlob {
+                            png: data,
+                            width: begin.image_width,
+                            height: begin.image_height,
+                            sha256: computed,
+                        },
+                        control,
+                    ));
                 }
                 FrameKind::Error => return Err(Self::parse_guest_error(&frame.payload)),
                 _ => return Err(protocol_error("图片流中出现意外帧类型")),
             }
+        }
+    }
+
+    pub fn capture(&self, remote_window_id: &str) -> Result<CaptureBlob, AppError> {
+        if !is_valid_short_id(remote_window_id, "w") {
+            return Err(AppError::invalid("window_id 不是有效的窗口短 ID"));
+        }
+        let (mut stream, req_id) = self.open_request(&GuestRequest::Capture {
+            window_id: remote_window_id.to_string(),
+        })?;
+        let (blob, control) = self.read_png_blob(&mut stream, req_id)?;
+        if control.is_some() {
+            return Err(protocol_error("下载器窗口截图响应不应携带桌面控制元数据"));
+        }
+        Ok(blob)
+    }
+
+    fn control_request(
+        &self,
+        action: ControlAction,
+    ) -> Result<(SecureStream, u32), AppError> {
+        self.open_request(&GuestRequest::Control { action })
+    }
+
+    pub fn control_capabilities(&self) -> Result<ControlInfo, AppError> {
+        let (mut stream, req_id) = self.control_request(ControlAction::Capabilities)?;
+        let info = match self.read_control(&mut stream, req_id)? {
+            GuestResponse::ControlInfo { info } => info,
+            _ => return Err(protocol_error("控制能力响应类型不匹配")),
+        };
+        if info.max_steps as usize > MAX_CONTROL_STEPS
+            || info.max_seconds > MAX_CONTROL_SECONDS
+            || info.max_text_bytes as usize > MAX_CONTROL_TEXT_BYTES
+            || info.screen_width > 16_384
+            || info.screen_height > 16_384
+        {
+            return Err(protocol_error("虚拟机端返回的控制能力上限不合法"));
+        }
+        Ok(info)
+    }
+
+    pub fn control_windows(&self) -> Result<Vec<ControlWindowInfo>, AppError> {
+        let (mut stream, req_id) = self.control_request(ControlAction::Windows)?;
+        let windows = match self.read_control(&mut stream, req_id)? {
+            GuestResponse::ControlWindows { windows } => windows,
+            _ => return Err(protocol_error("控制窗口列表响应类型不匹配")),
+        };
+        if windows.len() > 128 {
+            return Err(protocol_error("虚拟机端返回的控制窗口数量超过硬上限"));
+        }
+        let mut seen = HashSet::new();
+        for w in &windows {
+            if !is_valid_short_id(&w.window_id, "w") || !seen.insert(w.window_id.clone()) {
+                return Err(protocol_error("控制窗口列表包含无效或重复的窗口短 ID"));
+            }
+            if w.width == 0
+                || w.height == 0
+                || w.width > 16_384
+                || w.height > 16_384
+                || u64::from(w.width) * u64::from(w.height)
+                    > crate::protocol::MAX_SCREENSHOT_PIXELS_HARD_LIMIT
+            {
+                return Err(protocol_error("控制窗口尺寸字段非法"));
+            }
+        }
+        Ok(windows)
+    }
+
+    pub fn control_observe(
+        &self,
+        remote_window_id: Option<&str>,
+    ) -> Result<ControlObservation, AppError> {
+        if let Some(id) = remote_window_id {
+            if !is_valid_short_id(id, "w") {
+                return Err(AppError::invalid("window_id 不是有效的虚拟机窗口短 ID"));
+            }
+        }
+        let (mut stream, req_id) = self.control_request(ControlAction::Observe {
+            window_id: remote_window_id.map(|s| s.to_string()),
+        })?;
+        let (blob, control) = self.read_png_blob(&mut stream, req_id)?;
+        let meta = control.ok_or_else(|| protocol_error("桌面观察响应缺少控制元数据"))?;
+        if !is_valid_short_id(&meta.frame_id, "v") {
+            return Err(protocol_error("桌面观察响应的 frame_id 格式无效"));
+        }
+        if meta.window_id.as_deref() != remote_window_id {
+            return Err(protocol_error("桌面观察响应的目标窗口与请求不一致"));
+        }
+        if meta.screen_width == 0
+            || meta.screen_height == 0
+            || meta.screen_width > 16_384
+            || meta.screen_height > 16_384
+        {
+            return Err(protocol_error("桌面观察响应的屏幕尺寸字段非法"));
+        }
+        if remote_window_id.is_none() {
+            if meta.origin_x != 0
+                || meta.origin_y != 0
+                || meta.screen_width != blob.width
+                || meta.screen_height != blob.height
+            {
+                return Err(protocol_error("桌面观察响应的原点或尺寸与图像不一致"));
+            }
+        }
+        if meta.origin_x.unsigned_abs() > 1_000_000 || meta.origin_y.unsigned_abs() > 1_000_000 {
+            return Err(protocol_error("桌面观察响应的图像原点超出合理范围"));
+        }
+        match (meta.cursor_x, meta.cursor_y) {
+            (Some(x), Some(y)) => {
+                if x < 0 || y < 0 || x >= blob.width as i32 || y >= blob.height as i32 {
+                    return Err(protocol_error("桌面观察响应的光标坐标超出图像范围"));
+                }
+            }
+            (None, None) => {}
+            _ => return Err(protocol_error("桌面观察响应的光标坐标字段不完整")),
+        }
+        Ok(ControlObservation { blob, meta })
+    }
+
+    pub fn control_act(
+        &self,
+        remote_frame_id: &str,
+        steps: &[ControlStep],
+    ) -> Result<ActOutcome, AppError> {
+        if !is_valid_short_id(remote_frame_id, "v") {
+            return Err(AppError::invalid("frame_id 不是有效的观察帧短 ID"));
+        }
+        validate_control_steps(steps).map_err(AppError::invalid)?;
+        let (mut stream, req_id) = self.control_request(ControlAction::Act {
+            frame_id: remote_frame_id.to_string(),
+            steps: steps.to_vec(),
+        })?;
+        let outcome = match self.read_control(&mut stream, req_id)? {
+            GuestResponse::ControlAct { outcome } => outcome,
+            _ => return Err(protocol_error("控制动作响应类型不匹配")),
+        };
+        let total = steps.len() as u32;
+        if outcome.total_steps != total || outcome.applied_steps > total {
+            return Err(protocol_error("控制动作响应的步数与请求不一致"));
+        }
+        if outcome.completed {
+            if outcome.applied_steps != total
+                || outcome.failed_step.is_some()
+                || outcome.error_code.is_some()
+            {
+                return Err(protocol_error("控制动作成功响应的字段不一致"));
+            }
+        } else {
+            let failed = outcome
+                .failed_step
+                .ok_or_else(|| protocol_error("控制动作失败响应缺少 failed_step"))?;
+            if failed >= total
+                || outcome.applied_steps > failed
+                || outcome.error_code.is_none()
+            {
+                return Err(protocol_error("控制动作失败响应的字段不一致"));
+            }
+        }
+        Ok(outcome)
+    }
+
+    pub fn control_launch(
+        &self,
+        program: &str,
+        args: &[String],
+        working_dir: Option<&str>,
+    ) -> Result<u32, AppError> {
+        validate_launch_args(program, args, working_dir).map_err(AppError::invalid)?;
+        let (mut stream, req_id) = self.control_request(ControlAction::Launch {
+            program: program.to_string(),
+            args: args.to_vec(),
+            working_dir: working_dir.map(|s| s.to_string()),
+        })?;
+        match self.read_control(&mut stream, req_id)? {
+            GuestResponse::ControlLaunched { pid } => {
+                if pid == 0 {
+                    return Err(protocol_error("控制启动响应返回了无效 PID"));
+                }
+                Ok(pid)
+            }
+            _ => Err(protocol_error("控制启动响应类型不匹配")),
         }
     }
 

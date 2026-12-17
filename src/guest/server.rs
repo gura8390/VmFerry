@@ -17,8 +17,8 @@ use crate::config::{is_reparse_attrs, prepare_guest_root, GuestConfig};
 use crate::crypto::{guest_handshake, SecureStream};
 use crate::error::AppError;
 use crate::protocol::{
-    BlobBegin, BlobEnd, DownloadState, ErrorCode, ErrorPayload, FileBegin, FileEnd, FrameKind,
-    GuestRequest, GuestResponse, WindowInfo, MAX_CHUNK_PLAINTEXT,
+    BlobBegin, BlobEnd, ControlAction, DownloadState, ErrorCode, ErrorPayload, FileBegin, FileEnd,
+    FrameKind, GuestRequest, GuestResponse, ObserveMeta, WindowInfo, MAX_CHUNK_PLAINTEXT,
     MAX_CONTROL_PLAINTEXT, MAX_REQUEST_JSON, PROTOCOL_VERSION,
 };
 use crate::sanitize::{
@@ -28,6 +28,7 @@ use crate::win::capture::{capture_png, list_allowed_windows};
 use crate::win::watcher::start_directory_watcher;
 use crate::{sanitize, VERSION};
 
+use super::control::ControlEngine;
 use super::monitor::MonitorTracker;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -48,6 +49,7 @@ pub struct GuestState {
     allowed_processes: Vec<String>,
     monitor: Mutex<MonitorTracker>,
     window_index: Mutex<HashMap<String, WindowRef>>,
+    control: ControlEngine,
 }
 
 pub struct GuestServer {
@@ -60,6 +62,8 @@ pub struct GuestServer {
 impl GuestServer {
     /// 校验配置、规范化下载根目录、启动目录监听并绑定 TCP 地址。
     pub fn bind(cfg: GuestConfig) -> Result<Self, AppError> {
+        // 统一物理像素坐标：GDI 截图、窗口矩形与 SendInput 绝对坐标。
+        crate::win::desktop::set_dpi_awareness();
         cfg.validate(true)?;
         let root = prepare_guest_root(&cfg)?;
         let guest_private = cfg.guest_private_bytes()?;
@@ -95,6 +99,7 @@ impl GuestServer {
             .local_addr()
             .map_err(|e| AppError::config(format!("无法读取监听地址：{}", e.kind())))?;
         let max_connections = cfg.max_connections;
+        let control = ControlEngine::new(&cfg);
         let state = Arc::new(GuestState {
             cfg,
             root,
@@ -103,6 +108,7 @@ impl GuestServer {
             allowed_processes,
             monitor: Mutex::new(monitor),
             window_index: Mutex::new(HashMap::new()),
+            control,
         });
         Ok(Self {
             state,
@@ -229,6 +235,53 @@ fn dispatch(
         GuestRequest::Delete { file_id } => handle_delete(state, secure, req_id, &file_id),
         GuestRequest::Windows => handle_windows(state, secure, req_id),
         GuestRequest::Capture { window_id } => handle_capture(state, secure, req_id, &window_id),
+        GuestRequest::Control { action } => handle_control(state, secure, req_id, action),
+    }
+}
+
+fn handle_control(
+    state: &GuestState,
+    secure: &mut SecureStream,
+    req_id: u32,
+    action: ControlAction,
+) -> Result<(), ErrorCode> {
+    match action {
+        ControlAction::Capabilities => send_control(
+            secure,
+            req_id,
+            &GuestResponse::ControlInfo {
+                info: state.control.info(),
+            },
+        ),
+        ControlAction::Windows => {
+            let windows = state.control.windows()?;
+            send_control(secure, req_id, &GuestResponse::ControlWindows { windows })
+        }
+        ControlAction::Observe { window_id } => {
+            let observation = state.control.observe(window_id.as_deref())?;
+            send_png_blob(
+                secure,
+                req_id,
+                &observation.png,
+                observation.width,
+                observation.height,
+                Some(observation.meta),
+            )
+        }
+        ControlAction::Act { frame_id, steps } => {
+            let outcome = state.control.act(&frame_id, &steps)?;
+            send_control(secure, req_id, &GuestResponse::ControlAct { outcome })
+        }
+        ControlAction::Launch {
+            program,
+            args,
+            working_dir,
+        } => {
+            let pid = state
+                .control
+                .launch(&program, &args, working_dir.as_deref())?;
+            send_control(secure, req_id, &GuestResponse::ControlLaunched { pid })
+        }
     }
 }
 
@@ -587,6 +640,20 @@ fn handle_capture(
         state.cfg.max_screenshot_pixels,
         state.cfg.max_screenshot_bytes,
     )?;
+    send_png_blob(secure, req_id, &png, width, height, None)
+}
+
+fn send_png_blob(
+    secure: &mut SecureStream,
+    req_id: u32,
+    png: &[u8],
+    width: u32,
+    height: u32,
+    control: Option<ObserveMeta>,
+) -> Result<(), ErrorCode> {
+    if png.is_empty() {
+        return Err(ErrorCode::Internal);
+    }
     let digest = sanitize::sha256_hex(&png);
     let begin = BlobBegin {
         mime: "image/png".to_string(),
@@ -594,6 +661,7 @@ fn handle_capture(
         sha256: digest.clone(),
         image_width: width,
         image_height: height,
+        control,
     };
     let begin_bytes = serde_json::to_vec(&begin).map_err(|_| ErrorCode::Internal)?;
     secure

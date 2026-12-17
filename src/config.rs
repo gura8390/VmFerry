@@ -159,6 +159,22 @@ impl OcrConfig {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(deny_unknown_fields)]
+pub struct HostControlConfig {
+    /// 是否允许宿主机 MCP/CLI 发起虚拟机桌面控制请求。只能本地修改，MCP 不提供写入口。
+    #[serde(default)]
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(deny_unknown_fields)]
+pub struct GuestControlConfig {
+    /// 是否允许被动执行宿主机发来的桌面控制请求。
+    #[serde(default)]
+    pub enabled: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HostConfig {
@@ -183,6 +199,8 @@ pub struct HostConfig {
     pub blocked_extensions: Vec<String>,
     #[serde(default)]
     pub ocr: OcrConfig,
+    #[serde(default)]
+    pub control: HostControlConfig,
 }
 
 impl HostConfig {
@@ -290,7 +308,8 @@ impl HostConfig {
                 "timeout_secs": self.ocr.timeout_secs,
                 "args": self.ocr.args,
             },
-            "mutable_settings": ["ocr.enabled"]
+            "mutable_settings": ["ocr.enabled"],
+            "control": { "enabled": self.control.enabled }
         })
     }
 }
@@ -413,6 +432,8 @@ pub struct GuestConfig {
     pub max_windows: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_downloader: Option<String>,
+    #[serde(default)]
+    pub control: GuestControlConfig,
 }
 
 fn default_settle_secs() -> u64 {
@@ -727,6 +748,7 @@ pub fn create_instance(
             program: default_ocr_program_if_present(),
             ..OcrConfig::default()
         },
+        control: HostControlConfig::default(),
     };
     host_cfg.validate(false)?;
     let guest_cfg = GuestConfig {
@@ -750,6 +772,7 @@ pub fn create_instance(
         max_screenshot_pixels: MAX_SCREENSHOT_PIXELS_HARD_LIMIT,
         max_windows: DEFAULT_GUEST_MAX_WINDOWS,
         default_downloader: None,
+        control: GuestControlConfig::default(),
     };
     guest_cfg.validate(false)?;
     let host_text = toml::to_string_pretty(&host_cfg)
@@ -802,6 +825,7 @@ mod tests {
             allowed_schemes: default_allowed_schemes(),
             blocked_extensions: vec![],
             ocr: OcrConfig::default(),
+            control: HostControlConfig::default(),
         }
     }
 
@@ -887,6 +911,7 @@ mod tests {
             max_screenshot_pixels: MAX_SCREENSHOT_PIXELS_HARD_LIMIT,
             max_windows: DEFAULT_GUEST_MAX_WINDOWS,
             default_downloader: Some("thunder".into()),
+            control: GuestControlConfig::default(),
         };
         cfg.validate(false).unwrap();
         assert_eq!(cfg.allowed_process_names(), vec!["thunder.exe"]);

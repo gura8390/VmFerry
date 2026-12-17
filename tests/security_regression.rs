@@ -14,7 +14,8 @@ use vmferry::crypto::{generate_keypair, guest_handshake, host_handshake, SecureS
 use vmferry::host::client::HostClient;
 use vmferry::host::landing::{load_ledger, LandingTxn};
 use vmferry::protocol::{
-    BlobBegin, ErrorCode, ErrorPayload, FileBegin, FileEnd, FrameKind, GuestRequest,
+    ActOutcome, BlobBegin, BlobEnd, ControlInfo, ControlStep, ControlWindowInfo, ErrorCode,
+    ErrorPayload, FileBegin, FileEnd, FrameKind, GuestRequest, GuestResponse, ObserveMeta,
     MAX_CHUNK_PLAINTEXT,
 };
 use vmferry::sanitize::{is_sha256_hex, sanitize_filename, sha256_hex};
@@ -87,6 +88,54 @@ fn send_file_frames(
         &FileEnd {
             size: data.len() as u64,
             sha256: declared_sha.to_string(),
+        },
+    );
+}
+
+fn tiny_png() -> Vec<u8> {
+    let mut out = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut out, 1, 1);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&[255, 0, 0, 255]).unwrap();
+    }
+    out
+}
+
+fn send_blob_frames(
+    stream: &mut SecureStream,
+    req_id: u32,
+    png: &[u8],
+    width: u32,
+    height: u32,
+    control: Option<ObserveMeta>,
+) {
+    let digest = sha256_hex(png);
+    send_json(
+        stream,
+        FrameKind::BlobBegin,
+        req_id,
+        0,
+        &BlobBegin {
+            mime: "image/png".into(),
+            size: png.len() as u64,
+            sha256: digest.clone(),
+            image_width: width,
+            image_height: height,
+            control,
+        },
+    );
+    let _ = stream.send_frame(FrameKind::BlobChunk, req_id, 1, png);
+    send_json(
+        stream,
+        FrameKind::BlobEnd,
+        req_id,
+        2,
+        &BlobEnd {
+            size: png.len() as u64,
+            sha256: digest,
         },
     );
 }
@@ -421,6 +470,7 @@ fn malformed_control_json_and_absurd_blob_size_are_rejected() {
                 sha256: sha256_hex(b"png"),
                 image_width: 640,
                 image_height: 480,
+                control: None,
             },
         );
         let _ = s.recv_frame();
@@ -703,4 +753,221 @@ fn host_execution_path_has_no_listening_socket_code() {
     assert!(include_str!("../src/host/client.rs").contains("TcpStream::connect_timeout"));
     assert!(include_str!("../src/host/mcp.rs").contains("stdin.lock()"));
     assert!(include_str!("../src/host/mcp.rs").contains("stdout.lock()"));
+}
+
+// ---------------------------------------------------------------------------
+// 虚拟机桌面控制：宿主机端不信任恶意/被攻陷虚拟机端的响应
+// ---------------------------------------------------------------------------
+
+#[test]
+fn guest_control_capabilities_and_window_list_are_strictly_validated() {
+    let keys = make_keys();
+    let dir = test_dir("sec-control-caps");
+    let inbox = dir.join("inbox");
+    let state = dir.join("state");
+    fs::create_dir_all(&inbox).unwrap();
+    fs::create_dir_all(&state).unwrap();
+
+    let (addr, join) = scripted_guest(&keys, move |mut s| {
+        let (id, req) = next_request(&mut s);
+        assert!(matches!(
+            req,
+            GuestRequest::Control {
+                action: vmferry::protocol::ControlAction::Capabilities
+            }
+        ));
+        send_json(
+            &mut s,
+            FrameKind::ControlJson,
+            id,
+            0,
+            &GuestResponse::ControlInfo {
+                info: ControlInfo {
+                    enabled: true,
+                    screen_width: 99_999,
+                    screen_height: 600,
+                    max_steps: 24,
+                    max_seconds: 30,
+                    max_text_bytes: 4096,
+                },
+            },
+        );
+        let _ = s.recv_frame();
+    });
+    let err = make_client(addr, &dir, &keys)
+        .control_capabilities()
+        .unwrap_err();
+    join.join().unwrap();
+    assert_eq!(err.code, "protocol_error");
+
+    let duplicate = ControlWindowInfo {
+        window_id: "w-aaaaaaaa".into(),
+        width: 640,
+        height: 480,
+        minimized: false,
+        foreground: false,
+    };
+    let (addr, join) = scripted_guest(&keys, move |mut s| {
+        let (id, _) = next_request(&mut s);
+        send_json(
+            &mut s,
+            FrameKind::ControlJson,
+            id,
+            0,
+            &GuestResponse::ControlWindows {
+                windows: vec![duplicate.clone(), duplicate],
+            },
+        );
+        let _ = s.recv_frame();
+    });
+    let err = make_client(addr, &dir, &keys)
+        .control_windows()
+        .unwrap_err();
+    join.join().unwrap();
+    assert_eq!(err.code, "protocol_error");
+}
+
+#[test]
+fn guest_control_observe_forged_metadata_and_act_outcome_are_rejected() {
+    let keys = make_keys();
+    let dir = test_dir("sec-control-observe");
+    let inbox = dir.join("inbox");
+    let state = dir.join("state");
+    fs::create_dir_all(&inbox).unwrap();
+    fs::create_dir_all(&state).unwrap();
+    let png = tiny_png();
+    let png_for_guest = png.clone();
+    let (addr, join) = scripted_guest(&keys, move |mut s| {
+        let (id, req) = next_request(&mut s);
+        assert!(matches!(
+            req,
+            GuestRequest::Control {
+                action: vmferry::protocol::ControlAction::Observe { .. }
+            }
+        ));
+        let meta = ObserveMeta {
+            frame_id: "v-aaaaaaaa".into(),
+            // 请求的是桌面帧（window_id=None），恶意虚拟机却声称来自某个窗口。
+            window_id: Some("w-aaaaaaaa".into()),
+            origin_x: 0,
+            origin_y: 0,
+            screen_width: 800,
+            screen_height: 600,
+            cursor_x: None,
+            cursor_y: None,
+            cursor_visible: false,
+        };
+        send_blob_frames(&mut s, id, &png_for_guest, 1, 1, Some(meta));
+    });
+    let err = make_client(addr, &dir, &keys)
+        .control_observe(None)
+        .unwrap_err();
+    join.join().unwrap();
+    assert_eq!(err.code, "protocol_error");
+
+    let (addr, join) = scripted_guest(&keys, move |mut s| {
+        let (id, _) = next_request(&mut s);
+        send_json(
+            &mut s,
+            FrameKind::ControlJson,
+            id,
+            0,
+            &GuestResponse::ControlAct {
+                outcome: ActOutcome {
+                    completed: true,
+                    applied_steps: 0,
+                    total_steps: 1,
+                    failed_step: None,
+                    error_code: None,
+                },
+            },
+        );
+        let _ = s.recv_frame();
+    });
+    let steps = vec![ControlStep::Wait { ms: 1 }];
+    let err = make_client(addr, &dir, &keys)
+        .control_act("v-aaaaaaaa", &steps)
+        .unwrap_err();
+    join.join().unwrap();
+    assert_eq!(err.code, "protocol_error");
+
+    let (addr, join) = scripted_guest(&keys, move |mut s| {
+        let (id, _) = next_request(&mut s);
+        send_json(
+            &mut s,
+            FrameKind::ControlJson,
+            id,
+            0,
+            &GuestResponse::ControlLaunched { pid: 0 },
+        );
+        let _ = s.recv_frame();
+    });
+    let err = make_client(addr, &dir, &keys)
+        .control_launch(r"C:\Windows\System32\notepad.exe", &[], None)
+        .unwrap_err();
+    join.join().unwrap();
+    assert_eq!(err.code, "protocol_error");
+}
+
+#[test]
+fn control_client_rejects_invalid_actions_and_ids_before_connecting() {
+    let keys = make_keys();
+    let dir = test_dir("sec-control-args");
+    let inbox = dir.join("inbox");
+    let state = dir.join("state");
+    fs::create_dir_all(&inbox).unwrap();
+    fs::create_dir_all(&state).unwrap();
+    // 不可达端口：若参数校验失效，错误码会是 network_error/timeout 而不是 invalid_argument。
+    let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
+    let client = make_client(addr, &dir, &keys);
+    assert_eq!(
+        client.control_observe(Some("w-bad")).unwrap_err().code,
+        "invalid_argument"
+    );
+    assert_eq!(
+        client.control_observe(Some("not-an-id")).unwrap_err().code,
+        "invalid_argument"
+    );
+    assert_eq!(
+        client
+            .control_act("v-abcdefgh", &[])
+            .unwrap_err()
+            .code,
+        "invalid_argument"
+    );
+    let too_many_text = vec![ControlStep::Type {
+        text: "a".repeat(vmferry::protocol::MAX_CONTROL_TEXT_BYTES + 1),
+    }];
+    assert_eq!(
+        client
+            .control_act("v-abcdefgh", &too_many_text)
+            .unwrap_err()
+            .code,
+        "invalid_argument"
+    );
+    assert_eq!(
+        client
+            .control_launch("notepad.exe", &[], None)
+            .unwrap_err()
+            .code,
+        "invalid_argument"
+    );
+    assert_eq!(
+        client
+            .control_launch(
+                r"C:\Windows\System32\cmd.exe",
+                &["x".repeat(vmferry::protocol::MAX_CONTROL_ARG_BYTES + 1)],
+                None,
+            )
+            .unwrap_err()
+            .code,
+        "invalid_argument"
+    );
+    assert_eq!(
+        client
+            .control_launch(r"C:\Windows\System32\cmd.exe", &[], Some("relative"))
+            .unwrap_err()
+            .code,
+        "invalid_argument"
+    );
 }

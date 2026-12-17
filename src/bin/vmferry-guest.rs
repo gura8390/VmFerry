@@ -4,7 +4,7 @@ use vmferry::config::{load_guest_config, prepare_guest_root};
 use vmferry::guest::GuestServer;
 use vmferry::VERSION;
 
-const GUEST_USAGE: &str = r#"VmFerry 虚拟机端（vmferry-guest）— 只被动接受宿主机连接的下载监控与文件服务
+const GUEST_USAGE: &str = r#"VmFerry 虚拟机端（vmferry-guest）— 只被动接受宿主机连接的下载监控、文件服务与可选桌面控制执行器
 
 用法：
   vmferry-guest --config <guest.toml>
@@ -17,8 +17,10 @@ const GUEST_USAGE: &str = r#"VmFerry 虚拟机端（vmferry-guest）— 只被�
 安全边界：
   - 所有文件操作只针对 download_dir 内经目录扫描索引的不透明短 ID；
   - 协议不接受任意路径，不跟随符号链接、目录联接或其他重解析点；
-  - 仅抓取 process_names 与已配置下载器程序名对应进程的可见窗口；
-  - 下载器只以“允许列表程序 + 固定参数 + 单独一个链接参数”启动，不经过 shell。
+   - 仅抓取 process_names 与已配置下载器程序名对应进程的可见窗口；
+   - 下载器只以“允许列表程序 + 固定参数 + 单独一个链接参数”启动，不经过 shell。
+   - 桌面控制默认关闭；guest.toml 的 [control] enabled=true 后被动执行宿主机发来的观察、
+     鼠标键盘与程序启动请求：不设应用/输入白名单，虚拟机内动作不需要确认；不提供文件上传。
 "#;
 
 fn fail(message: impl AsRef<str>) -> ! {

@@ -4,10 +4,12 @@
 //! `version:u8 | kind:u8 | reserved:u16(=0) | request_id:u32 | seq:u32 | payload`
 
 use serde::{Deserialize, Serialize};
+use std::path::Path;
 
 use crate::sanitize::FileCategory;
 
-pub const PROTOCOL_VERSION: u8 = 1;
+/// 协议 v2：在原有下载监控/拉取/删除操作之外新增虚拟机桌面控制操作与观察元数据。
+pub const PROTOCOL_VERSION: u8 = 2;
 pub const NOISE_PARAMS: &str = "Noise_XX_25519_ChaChaPoly_SHA256";
 pub const HANDSHAKE_PREFIX_LEN: usize = 2;
 pub const MAX_HANDSHAKE_MSG: usize = 4096;
@@ -27,6 +29,17 @@ pub const MAX_TRANSFER_BYTES_HARD_LIMIT: u64 = 1024 * 1024 * 1024 * 1024;
 pub const MAX_LIST_ENTRIES_HARD_LIMIT: usize = 500;
 pub const MAX_TASK_NAME_CHARS: usize = 96;
 pub const DEFAULT_MAX_URL_BYTES: usize = 8192;
+pub const MAX_CONTROL_STEPS: usize = 24;
+pub const MAX_CONTROL_SECONDS: u64 = 30;
+pub const MAX_CONTROL_TEXT_BYTES: usize = 4096;
+pub const MAX_CONTROL_ARG_COUNT: usize = 32;
+pub const MAX_CONTROL_ARG_BYTES: usize = 1024;
+pub const MAX_CONTROL_PROGRAM_BYTES: usize = 2048;
+pub const MAX_CONTROL_WAIT_MS: u64 = 10_000;
+pub const MAX_CONTROL_DRAG_MS: u64 = 5_000;
+pub const MAX_CONTROL_FRAMES: usize = 32;
+pub const CONTROL_FRAME_TTL_SECS: u64 = 300;
+pub const MAX_CONTROL_WINDOW_TOKENS: usize = 1024;
 
 /// 由虚拟机端回传、宿主机按固定中文解释的结构化错误码。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,6 +58,14 @@ pub enum ErrorCode {
     IoError,
     WindowNotFound,
     WindowUnavailable,
+    ControlDisabled,
+    DesktopUnavailable,
+    FrameExpired,
+    FocusFailed,
+    ForegroundChanged,
+    InputFailed,
+    InvalidKey,
+    OutOfBounds,
     TooLarge,
     UnsupportedProtocol,
     Internal,
@@ -64,8 +85,16 @@ impl ErrorCode {
             Self::PathDenied => "虚拟机端拒绝了越界路径访问",
             Self::FileChanged => "传输期间虚拟机端文件发生变化",
             Self::IoError => "虚拟机端文件读写失败",
-            Self::WindowNotFound => "下载器窗口不存在或已刷新，请重新列出窗口",
-            Self::WindowUnavailable => "该下载器窗口当前无法在不打扰用户的情况下抓取",
+            Self::WindowNotFound => "窗口不存在或窗口 ID 已刷新/过期，请重新列出窗口",
+            Self::WindowUnavailable => "该窗口当前无法抓取（可能已最小化、隐藏或不可见）",
+            Self::ControlDisabled => "虚拟机端未启用桌面控制，请在 guest.toml 的 [control] 中设置 enabled=true",
+            Self::DesktopUnavailable => "当前虚拟机桌面不可用（可能已锁屏、处于安全桌面或没有交互式桌面会话）",
+            Self::FrameExpired => "画面帧已过期或窗口位置、大小已变化，请重新 observe",
+            Self::FocusFailed => "无法把虚拟机中的目标窗口切换到前台，无法继续输入",
+            Self::ForegroundChanged => "动作序列执行期间前台窗口发生变化，已中止后续输入；请重新 observe",
+            Self::InputFailed => "虚拟机端注入鼠标或键盘输入失败",
+            Self::InvalidKey => "按键名称无效或不支持",
+            Self::OutOfBounds => "动作坐标超出当前观察画面的范围，请重新 observe",
             Self::TooLarge => "请求或文件超过大小上限",
             Self::UnsupportedProtocol => "协议版本不受支持",
             Self::Internal => "虚拟机端内部错误",
@@ -186,6 +215,208 @@ pub fn decode_frame_plaintext(plaintext: &[u8]) -> Result<Frame, &'static str> {
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MouseButton {
+    #[default]
+    Left,
+    Right,
+    Middle,
+}
+
+fn default_click_count() -> u8 {
+    1
+}
+
+fn default_drag_ms() -> u64 {
+    300
+}
+
+/// `vmferry_vm_act` 的单个动作。坐标一律相对于产生 `frame_id` 的观察画面。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ControlStep {
+    Click {
+        x: i32,
+        y: i32,
+        #[serde(default)]
+        button: MouseButton,
+        #[serde(default = "default_click_count")]
+        count: u8,
+    },
+    Move {
+        x: i32,
+        y: i32,
+    },
+    Drag {
+        from_x: i32,
+        from_y: i32,
+        to_x: i32,
+        to_y: i32,
+        #[serde(default)]
+        button: MouseButton,
+        #[serde(default = "default_drag_ms")]
+        duration_ms: u64,
+    },
+    Scroll {
+        /// 滚轮刻度数（正数向上/向左，负数向下/向右），绝对值 1 到 20。
+        delta: i32,
+        #[serde(default)]
+        horizontal: bool,
+        #[serde(default)]
+        x: Option<i32>,
+        #[serde(default)]
+        y: Option<i32>,
+    },
+    Type {
+        text: String,
+    },
+    Key {
+        key: String,
+    },
+    Hotkey {
+        keys: Vec<String>,
+    },
+    Wait {
+        ms: u64,
+    },
+    /// 将当前帧对应的目标窗口切到前台并验证；桌面帧没有目标窗口。
+    Focus,
+}
+
+/// 宿主机与虚拟机端共同执行的动作批次硬约束。
+pub fn validate_control_steps(steps: &[ControlStep]) -> Result<(), &'static str> {
+    if steps.is_empty() || steps.len() > MAX_CONTROL_STEPS {
+        return Err("动作步数必须在 1 到 24 之间");
+    }
+    let mut text_bytes = 0usize;
+    let mut elapsed_ms = 0u64;
+    for step in steps {
+        match step {
+            ControlStep::Click { count, .. } => {
+                if !(1..=3).contains(count) {
+                    return Err("click.count 必须在 1 到 3 之间");
+                }
+            }
+            ControlStep::Move { .. } => {}
+            ControlStep::Drag { duration_ms, .. } => {
+                if *duration_ms > MAX_CONTROL_DRAG_MS {
+                    return Err("drag.duration_ms 不能超过 5000");
+                }
+                elapsed_ms = elapsed_ms.saturating_add(*duration_ms);
+            }
+            ControlStep::Scroll { delta, x, y, .. } => {
+                if !(-20..=20).contains(delta) || *delta == 0 {
+                    return Err("scroll.delta 必须是 -20 到 20 之间的非零整数");
+                }
+                if x.is_some() != y.is_some() {
+                    return Err("scroll 的 x 与 y 必须同时提供或同时省略");
+                }
+            }
+            ControlStep::Type { text } => {
+                if text.is_empty() {
+                    return Err("type.text 不能为空");
+                }
+                text_bytes = text_bytes.saturating_add(text.len());
+                if text_bytes > MAX_CONTROL_TEXT_BYTES {
+                    return Err("单次动作序列中的输入文本超过 4096 字节上限");
+                }
+                if text
+                    .chars()
+                    .any(|c| c == '\0' || (c.is_control() && !matches!(c, '\n' | '\r' | '\t')))
+                {
+                    return Err("type.text 不允许 NUL 或除换行、回车、制表符外的控制字符");
+                }
+            }
+            ControlStep::Key { key } => {
+                if key.is_empty()
+                    || key.len() > 24
+                    || key.chars().any(|c| c.is_control() || c.is_whitespace())
+                {
+                    return Err("key.key 无效（应为 1 到 24 字节的按键名）");
+                }
+            }
+            ControlStep::Hotkey { keys } => {
+                if !(2..=4).contains(&keys.len()) {
+                    return Err("hotkey.keys 必须包含 2 到 4 个按键名（修饰键 + 主键）");
+                }
+                if keys
+                    .iter()
+                    .any(|k| k.is_empty() || k.len() > 24 || k.chars().any(|c| c.is_control() || c.is_whitespace()))
+                {
+                    return Err("hotkey.keys 含无效按键名");
+                }
+            }
+            ControlStep::Wait { ms } => {
+                if *ms > MAX_CONTROL_WAIT_MS {
+                    return Err("wait.ms 不能超过 10000");
+                }
+                elapsed_ms = elapsed_ms.saturating_add(*ms);
+            }
+            ControlStep::Focus => {}
+        }
+        if elapsed_ms > MAX_CONTROL_SECONDS * 1000 {
+            return Err("动作序列累计等待与拖拽时长不能超过 30 秒");
+        }
+    }
+    Ok(())
+}
+
+/// 校验直接启动应用请求：程序路径必须为绝对路径，参数数量与长度受限，不经过 shell。
+pub fn validate_launch_args(
+    program: &str,
+    args: &[String],
+    working_dir: Option<&str>,
+) -> Result<(), &'static str> {
+    if program.is_empty()
+        || program.len() > MAX_CONTROL_PROGRAM_BYTES
+        || program.chars().any(char::is_control)
+        || !Path::new(program).is_absolute()
+    {
+        return Err("program 必须是不含控制字符的绝对路径（最长 2048 字节）");
+    }
+    if args.len() > MAX_CONTROL_ARG_COUNT {
+        return Err("args 最多 32 项");
+    }
+    for arg in args {
+        if arg.len() > MAX_CONTROL_ARG_BYTES || arg.contains('\0') {
+            return Err("args 单项不能超过 1024 字节或包含 NUL");
+        }
+    }
+    if let Some(dir) = working_dir {
+        if dir.is_empty()
+            || dir.len() > MAX_CONTROL_PROGRAM_BYTES
+            || dir.chars().any(char::is_control)
+            || !Path::new(dir).is_absolute()
+        {
+            return Err("working_dir 必须是不含控制字符的绝对路径（最长 2048 字节）");
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum ControlAction {
+    Capabilities,
+    Windows,
+    Observe {
+        #[serde(default)]
+        window_id: Option<String>,
+    },
+    Act {
+        frame_id: String,
+        steps: Vec<ControlStep>,
+    },
+    Launch {
+        program: String,
+        #[serde(default)]
+        args: Vec<String>,
+        #[serde(default)]
+        working_dir: Option<String>,
+    },
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum GuestRequest {
@@ -205,6 +436,9 @@ pub enum GuestRequest {
     Windows,
     Capture {
         window_id: String,
+    },
+    Control {
+        action: ControlAction,
     },
 }
 
@@ -228,6 +462,18 @@ pub enum GuestResponse {
     },
     Windows {
         windows: Vec<WindowInfo>,
+    },
+    ControlInfo {
+        info: ControlInfo,
+    },
+    ControlWindows {
+        windows: Vec<ControlWindowInfo>,
+    },
+    ControlAct {
+        outcome: ActOutcome,
+    },
+    ControlLaunched {
+        pid: u32,
     },
 }
 
@@ -260,6 +506,55 @@ pub struct BlobBegin {
     pub sha256: String,
     pub image_width: u32,
     pub image_height: u32,
+    /// 仅桌面控制的 observe 响应携带；普通下载器窗口截图省略此字段。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control: Option<ObserveMeta>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ControlInfo {
+    pub enabled: bool,
+    pub screen_width: u32,
+    pub screen_height: u32,
+    pub max_steps: u32,
+    pub max_seconds: u64,
+    pub max_text_bytes: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ControlWindowInfo {
+    pub window_id: String,
+    pub width: u32,
+    pub height: u32,
+    pub minimized: bool,
+    pub foreground: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ObserveMeta {
+    pub frame_id: String,
+    #[serde(default)]
+    pub window_id: Option<String>,
+    pub origin_x: i32,
+    pub origin_y: i32,
+    pub screen_width: u32,
+    pub screen_height: u32,
+    #[serde(default)]
+    pub cursor_x: Option<i32>,
+    #[serde(default)]
+    pub cursor_y: Option<i32>,
+    pub cursor_visible: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActOutcome {
+    pub completed: bool,
+    pub applied_steps: u32,
+    pub total_steps: u32,
+    #[serde(default)]
+    pub failed_step: Option<u32>,
+    #[serde(default)]
+    pub error_code: Option<ErrorCode>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -387,7 +682,7 @@ mod tests {
         assert!(encode_frame_plaintext(FrameKind::Error, 1, 0, &[0u8; 5000]).is_err());
         assert!(decode_frame_plaintext(&raw[..5]).is_err());
         let mut bad = raw.clone();
-        bad[0] = 2;
+        bad[0] = 3;
         assert!(decode_frame_plaintext(&bad).is_err());
         let mut bad = raw;
         bad[1] = 99;
@@ -401,5 +696,82 @@ mod tests {
         assert!(matches!(req, GuestRequest::Pull { .. }));
         assert!(serde_json::from_str::<GuestRequest>(r#"{"op":"delete_all"}"#).is_err());
         assert!(serde_json::from_str::<GuestRequest>(r#"{"op":"pull"}"#).is_err());
+    }
+
+    #[test]
+    fn control_steps_validate_and_roundtrip() {
+        let steps: Vec<ControlStep> = serde_json::from_str(
+            r#"[
+                {"type":"click","x":10,"y":20,"button":"right","count":2},
+                {"type":"move","x":5,"y":6},
+                {"type":"drag","from_x":1,"from_y":2,"to_x":30,"to_y":40,"duration_ms":500},
+                {"type":"scroll","delta":-3,"horizontal":true,"x":2,"y":3},
+                {"type":"type","text":"你好 VmFerry\r\n"},
+                {"type":"key","key":"enter"},
+                {"type":"hotkey","keys":["ctrl","shift","s"]},
+                {"type":"wait","ms":100},
+                {"type":"focus"}
+            ]"#,
+        )
+        .unwrap();
+        validate_control_steps(&steps).unwrap();
+        let encoded = serde_json::to_string(&steps).unwrap();
+        let decoded: Vec<ControlStep> = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.len(), 9);
+        assert!(
+            serde_json::from_str::<Vec<ControlStep>>(
+                r#"[{"type":"click","x":1,"y":2,"buton":"right"}]"#
+            )
+            .is_err(),
+            "动作中的未知字段（例如拼错的 button）必须拒绝，不能静默按默认值执行"
+        );
+        let bad: Vec<ControlStep> =
+            serde_json::from_str(r#"[{"type":"click","x":1,"y":2,"count":4}]"#).unwrap();
+        assert!(validate_control_steps(&bad).is_err());
+        let bad: Vec<ControlStep> =
+            serde_json::from_str(r#"[{"type":"scroll","delta":0}]"#).unwrap();
+        assert!(validate_control_steps(&bad).is_err());
+        let bad: Vec<ControlStep> =
+            serde_json::from_str(r#"[{"type":"scroll","delta":1,"x":1}]"#).unwrap();
+        assert!(validate_control_steps(&bad).is_err());
+        let bad: Vec<ControlStep> =
+            serde_json::from_str(r#"[{"type":"hotkey","keys":["ctrl"]}]"#).unwrap();
+        assert!(validate_control_steps(&bad).is_err());
+        let bad: Vec<ControlStep> =
+            serde_json::from_str(r#"[{"type":"wait","ms":10001}]"#).unwrap();
+        assert!(validate_control_steps(&bad).is_err());
+        let bad: Vec<ControlStep> =
+            serde_json::from_str(r#"[{"type":"drag","from_x":0,"from_y":0,"to_x":1,"to_y":1,"duration_ms":5000},{"type":"drag","from_x":0,"from_y":0,"to_x":1,"to_y":1,"duration_ms":5000},{"type":"drag","from_x":0,"from_y":0,"to_x":1,"to_y":1,"duration_ms":5000},{"type":"drag","from_x":0,"from_y":0,"to_x":1,"to_y":1,"duration_ms":5000},{"type":"drag","from_x":0,"from_y":0,"to_x":1,"to_y":1,"duration_ms":5000},{"type":"drag","from_x":0,"from_y":0,"to_x":1,"to_y":1,"duration_ms":5000},{"type":"drag","from_x":0,"from_y":0,"to_x":1,"to_y":1,"duration_ms":5000}]"#).unwrap();
+        assert!(validate_control_steps(&bad).is_err());
+        let bad: Vec<ControlStep> =
+            serde_json::from_str(r#"[{"type":"type","text":"ok"},{"type":"type","text":"bad\u0000"}]"#).unwrap();
+        assert!(validate_control_steps(&bad).is_err());
+        let mut many = Vec::new();
+        for _ in 0..=MAX_CONTROL_STEPS {
+            many.push(ControlStep::Wait { ms: 0 });
+        }
+        assert!(validate_control_steps(&many).is_err());
+        let big = vec![ControlStep::Type {
+            text: "a".repeat(MAX_CONTROL_TEXT_BYTES + 1),
+        }];
+        assert!(validate_control_steps(&big).is_err());
+        let _: GuestRequest =
+            serde_json::from_str(r#"{"op":"control","action":{"action":"observe"}}"#).unwrap();
+    }
+
+    #[test]
+    fn launch_args_validation_rejects_relative_program_and_oversized_args() {
+        validate_launch_args(r"C:\Windows\System32\notepad.exe", &[], None).unwrap();
+        assert!(validate_launch_args("notepad.exe", &[], None).is_err());
+        assert!(validate_launch_args("", &[], None).is_err());
+        assert!(validate_launch_args(
+            "C:\\Windows\\System32\\notepad.exe",
+            &["a".repeat(MAX_CONTROL_ARG_BYTES + 1)],
+            None
+        )
+        .is_err());
+        let too_many = vec!["x".to_string(); MAX_CONTROL_ARG_COUNT + 1];
+        assert!(validate_launch_args("C:\\Windows\\System32\\cmd.exe", &too_many, None).is_err());
+        assert!(validate_launch_args("C:\\Windows\\System32\\cmd.exe", &[], Some("relative")).is_err());
     }
 }

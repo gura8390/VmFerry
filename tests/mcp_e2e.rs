@@ -130,12 +130,16 @@ fn mcp_stdio_full_workflow_and_persistence() {
     assert_eq!(init["result"]["serverInfo"]["name"], "vmferry-host");
     assert_eq!(init["result"]["capabilities"]["tools"]["listChanged"], false);
     assert!(init["result"]["instructions"].as_str().unwrap().contains("不可信"));
+    assert!(init["result"]["instructions"]
+        .as_str()
+        .unwrap()
+        .contains("不需要二次确认"));
     mcp.notify("notifications/initialized", json!({}));
 
     let tools = mcp.request("tools/list", json!({}));
     let tools = tools["result"]["tools"].as_array().unwrap();
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names.len(), 10);
+    assert_eq!(names.len(), 15);
     for required in [
         "vmferry_downloads_list",
         "vmferry_download_submit",
@@ -145,6 +149,11 @@ fn mcp_stdio_full_workflow_and_persistence() {
         "vmferry_window_capture",
         "vmferry_config_get",
         "vmferry_config_update",
+        "vmferry_vm_info",
+        "vmferry_vm_windows_list",
+        "vmferry_vm_observe",
+        "vmferry_vm_act",
+        "vmferry_vm_launch",
     ] {
         assert!(names.contains(&required), "MCP 缺少工具 {required}");
     }
@@ -156,11 +165,34 @@ fn mcp_stdio_full_workflow_and_persistence() {
     assert!(!resource_text.contains(&keys.host_priv_hex));
     let resource_json: Value = serde_json::from_str(resource_text).unwrap();
     assert_eq!(resource_json["config"]["host_private_key"], "已配置（隐藏）");
+    assert_eq!(resource_json["config"]["control"]["enabled"], false);
 
     let status = mcp.tool("vmferry_host_status", json!({}));
     assert_eq!(status.value["listener_active"], false);
     assert_eq!(status.value["transport"], "stdio");
     assert_eq!(status.value["ok"], true);
+    assert_eq!(status.value["control_enabled"], false);
+
+    // 控制默认关闭：info 告知开关状态，其他控制工具被宿主机端拒绝。
+    let vm_info = mcp.tool("vmferry_vm_info", json!({}));
+    assert_eq!(vm_info.value["ok"], true);
+    assert_eq!(vm_info.value["host_enabled"], false);
+    assert_eq!(vm_info.value["control_enabled"], false);
+    assert_eq!(vm_info.value["policy"]["input_allowlist"], false);
+    assert_eq!(vm_info.value["policy"]["file_upload"], false);
+    assert_eq!(vm_info.value["policy"]["vm_side_confirmation"], false);
+    for (tool, args) in [
+        ("vmferry_vm_windows_list", json!({})),
+        ("vmferry_vm_observe", json!({})),
+        ("vmferry_vm_launch", json!({"program": r"C:\Windows\System32\notepad.exe"})),
+    ] {
+        let err = mcp.tool_err(tool, args);
+        assert_eq!(err.value["error"]["code"], "control_disabled", "{tool}");
+    }
+    let err = mcp.tool_err("vmferry_vm_act", json!({"frame_id": "v-abcdefgh", "steps": [{"type": "click", "y": 1}]}));
+    assert_eq!(err.value["error"]["code"], "invalid_argument");
+    let err = mcp.tool_err("vmferry_vm_act", json!({"frame_id": "v-abcdefgh", "steps": [{"type": "unsupported"}]}));
+    assert_eq!(err.value["error"]["code"], "invalid_argument");
 
     // 错误参数与协议错误反馈。
     let err = mcp.tool_err("vmferry_download_submit", json!({"url": "https://example.com/a b"}));

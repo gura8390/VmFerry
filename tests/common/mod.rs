@@ -100,6 +100,7 @@ pub fn default_guest_config(
         max_screenshot_pixels: MAX_SCREENSHOT_PIXELS_HARD_LIMIT,
         max_windows: DEFAULT_GUEST_MAX_WINDOWS,
         default_downloader: None,
+        control: Default::default(),
     }
 }
 
@@ -123,6 +124,7 @@ pub fn default_host_config(
         allowed_schemes: vec!["http".into(), "https".into(), "thunder".into(), "magnet".into()],
         blocked_extensions: Vec::new(),
         ocr: OcrConfig::default(),
+        control: Default::default(),
     }
 }
 
