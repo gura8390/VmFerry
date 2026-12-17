@@ -1,0 +1,706 @@
+//! 安全回归：模拟被攻陷/恶意的虚拟机端，验证宿主机端对路径穿越、篡改、超大包、
+//! 错误密钥与收件箱覆盖攻击的防护；同时验证虚拟机端只按不透明短 ID 访问下载目录。
+
+mod common;
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use common::*;
+use vmferry::crypto::{generate_keypair, guest_handshake, host_handshake, SecureStream};
+use vmferry::host::client::HostClient;
+use vmferry::host::landing::{load_ledger, LandingTxn};
+use vmferry::protocol::{
+    BlobBegin, ErrorCode, ErrorPayload, FileBegin, FileEnd, FrameKind, GuestRequest,
+    MAX_CHUNK_PLAINTEXT,
+};
+use vmferry::sanitize::{is_sha256_hex, sanitize_filename, sha256_hex};
+use vmferry::win::motw::{has_valid_motw, write_and_verify_motw};
+use vmferry::win::process::sample_process_io;
+use vmferry::win::watcher::start_directory_watcher;
+
+fn scripted_guest<F>(keys: &Keys, script: F) -> (SocketAddr, std::thread::JoinHandle<()>)
+where
+    F: FnOnce(SecureStream) + Send + 'static,
+{
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let guest_private = keys.guest_priv;
+    let host_public = keys.host_pub;
+    let join = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+        if let Ok(secure) = guest_handshake(stream, &guest_private, &host_public) {
+            script(secure);
+        }
+    });
+    (addr, join)
+}
+
+fn next_request(stream: &mut SecureStream) -> (u32, GuestRequest) {
+    let frame = stream.recv_frame().expect("读取宿主机请求帧失败");
+    assert_eq!(frame.kind, FrameKind::ControlJson);
+    assert_eq!(frame.seq, 0);
+    let req: GuestRequest = serde_json::from_slice(&frame.payload).expect("请求 JSON 无效");
+    (frame.request_id, req)
+}
+
+fn send_json<T: serde::Serialize>(stream: &mut SecureStream, kind: FrameKind, id: u32, seq: u32, value: &T) {
+    let payload = serde_json::to_vec(value).unwrap();
+    let _ = stream.send_frame(kind, id, seq, &payload);
+}
+
+fn send_file_frames(
+    stream: &mut SecureStream,
+    req_id: u32,
+    name: &str,
+    data: &[u8],
+    declared_sha: &str,
+    chunks: &[&[u8]],
+) {
+    send_json(
+        stream,
+        FrameKind::FileBegin,
+        req_id,
+        0,
+        &FileBegin {
+            name: name.to_string(),
+            size: data.len() as u64,
+            sha256: declared_sha.to_string(),
+            modified_unix_ms: 0,
+        },
+    );
+    let mut seq = 1u32;
+    for chunk in chunks {
+        let _ = stream.send_frame(FrameKind::FileChunk, req_id, seq, chunk);
+        seq += 1;
+    }
+    send_json(
+        stream,
+        FrameKind::FileEnd,
+        req_id,
+        seq,
+        &FileEnd {
+            size: data.len() as u64,
+            sha256: declared_sha.to_string(),
+        },
+    );
+}
+
+fn make_client(addr: SocketAddr, dir: &Path, keys: &Keys) -> HostClient {
+    let inbox = dir.join("inbox");
+    let state = dir.join("state");
+    fs::create_dir_all(&inbox).unwrap();
+    fs::create_dir_all(&state).unwrap();
+    let cfg = default_host_config(addr, &inbox, &state, keys);
+    HostClient::new(cfg).unwrap()
+}
+
+fn inbox_entries(inbox: &Path) -> BTreeSet<String> {
+    fs::read_dir(inbox)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect()
+}
+
+fn ads_text(path: &Path) -> String {
+    fs::read_to_string(format!("{}:Zone.Identifier", path.display())).unwrap()
+}
+
+// ---------------------------------------------------------------------------
+// 宿主机零信任落盘
+// ---------------------------------------------------------------------------
+
+#[test]
+fn malicious_traversal_and_ads_filename_cannot_escape_inbox() {
+    let keys = make_keys();
+    let dir = test_dir("sec-traversal");
+    let inbox = dir.join("inbox");
+    fs::create_dir_all(&inbox).unwrap();
+    let state = dir.join("state");
+    fs::create_dir_all(&state).unwrap();
+    let data = b"payload-with-traversal-and-ads".to_vec();
+    let digest = sha256_hex(&data);
+    let data_for_guest = data.clone();
+    let digest_for_guest = digest.clone();
+    let (addr, join) = scripted_guest(&keys, move |mut s| {
+        let (id, req) = next_request(&mut s);
+        assert!(matches!(req, GuestRequest::Pull { .. }));
+        let evil_name = "..\\..\\..\\outside\\evil\u{202E}.mp4:Zone.Identifier";
+        send_file_frames(
+            &mut s,
+            id,
+            evil_name,
+            &data_for_guest,
+            &digest_for_guest,
+            &[&data_for_guest[..5], &data_for_guest[5..]],
+        );
+    });
+    let client = make_client(addr, &dir, &keys);
+    let published = client.pull("f-abcdefgh", &inbox).unwrap();
+    join.join().unwrap();
+
+    assert_eq!(published.sha256, digest);
+    assert_eq!(published.size_bytes, data.len() as u64);
+    assert_eq!(published.path.parent().unwrap(), inbox.as_path());
+    assert!(!published.file_name.contains(['/', '\\', ':', '\u{202E}']));
+    assert_eq!(published.file_name, sanitize_filename(&published.file_name, 100));
+    assert_eq!(fs::read(&published.path).unwrap(), data);
+    assert!(published.file_name.ends_with(".mp4_Zone.Identifier"));
+    assert!(has_valid_motw(&published.path));
+    let motw = ads_text(&published.path);
+    assert!(motw.contains("[ZoneTransfer]"));
+    assert!(motw.contains("ZoneId=3"));
+    assert!(!dir.join("outside").exists());
+    assert!(!dir.parent().unwrap().join("outside").exists());
+    assert_eq!(inbox_entries(&inbox).len(), 1);
+}
+
+#[test]
+fn existing_inbox_file_is_never_overwritten() {
+    let keys = make_keys();
+    let dir = test_dir("sec-overwrite");
+    let inbox = dir.join("inbox");
+    fs::create_dir_all(&inbox).unwrap();
+    fs::write(inbox.join("report.txt"), b"ORIGINAL").unwrap();
+    let data = b"NEW-CONTENT".to_vec();
+    let digest = sha256_hex(&data);
+
+    let d1 = data.clone();
+    let h1 = digest.clone();
+    let (addr1, join1) = scripted_guest(&keys, move |mut s| {
+        let (id, _) = next_request(&mut s);
+        send_file_frames(&mut s, id, "..\\report.txt", &d1, &h1, &[&d1]);
+    });
+    let client1 = make_client(addr1, &dir, &keys);
+    let first = client1.pull("f-abcdefgh", &inbox).unwrap();
+    join1.join().unwrap();
+    assert_eq!(first.path, inbox.join("report (1).txt"));
+    assert_eq!(fs::read(inbox.join("report.txt")).unwrap(), b"ORIGINAL");
+    assert_eq!(fs::read(&first.path).unwrap(), data);
+    assert!(has_valid_motw(&first.path));
+
+    let d2 = data.clone();
+    let h2 = digest.clone();
+    let (addr2, join2) = scripted_guest(&keys, move |mut s| {
+        let (id, _) = next_request(&mut s);
+        send_file_frames(&mut s, id, "report.txt", &d2, &h2, &[&d2]);
+    });
+    let client2 = make_client(addr2, &dir, &keys);
+    let second = client2.pull("f-abcdefgh", &inbox).unwrap();
+    join2.join().unwrap();
+    assert_eq!(second.path, inbox.join("report (2).txt"));
+    assert_eq!(fs::read(inbox.join("report.txt")).unwrap(), b"ORIGINAL");
+    assert_eq!(fs::read(&second.path).unwrap(), data);
+    assert!(has_valid_motw(&second.path));
+    assert_eq!(inbox_entries(&inbox).len(), 3);
+}
+
+#[test]
+fn tampered_content_is_rejected_and_partial_file_removed() {
+    let keys = make_keys();
+    let dir = test_dir("sec-tamper");
+    let inbox = dir.join("inbox");
+    fs::create_dir_all(&inbox).unwrap();
+    let original = b"trusted-bytes-original".to_vec();
+    let declared = sha256_hex(&original);
+    let tampered = b"evil-bytes--tampered".to_vec();
+    let h = declared.clone();
+    let (addr, join) = scripted_guest(&keys, move |mut s| {
+        let (id, _) = next_request(&mut s);
+        // 内容被替换但摘要仍声明原始哈希，且结束帧也撒谎为同一哈希。
+        send_file_frames(&mut s, id, "movie.mp4", &tampered, &h, &[&tampered[..7], &tampered[7..]]);
+    });
+    let client = make_client(addr, &dir, &keys);
+    let err = client.pull("f-abcdefgh", &inbox).unwrap_err();
+    join.join().unwrap();
+    assert_eq!(err.code, "integrity_failed");
+    assert!(inbox_entries(&inbox).is_empty(), "临时文件或半成品必须被清理");
+}
+
+#[test]
+fn declared_size_over_host_limit_is_rejected_before_creating_temp_file() {
+    let keys = make_keys();
+    let dir = test_dir("sec-too-large");
+    let inbox = dir.join("inbox");
+    let state = dir.join("state");
+    fs::create_dir_all(&inbox).unwrap();
+    fs::create_dir_all(&state).unwrap();
+    let (addr, join) = scripted_guest(&keys, move |mut s| {
+        let (id, _) = next_request(&mut s);
+        send_json(
+            &mut s,
+            FrameKind::FileBegin,
+            id,
+            0,
+            &FileBegin {
+                name: "huge.bin".into(),
+                size: 4096,
+                sha256: sha256_hex(b"x"),
+                modified_unix_ms: 0,
+            },
+        );
+        // 保持连接，直到宿主机读完开始帧后主动拒绝并断开。
+        let _ = s.recv_frame();
+    });
+    let mut cfg = default_host_config(addr, &inbox, &state, &keys);
+    cfg.max_transfer_bytes = 1024;
+    let client = HostClient::new(cfg).unwrap();
+    let err = client.pull("f-abcdefgh", &inbox).unwrap_err();
+    let _ = join.join();
+    assert_eq!(err.code, "file_too_large");
+    assert!(inbox_entries(&inbox).is_empty());
+}
+
+#[test]
+fn chunk_exceeding_declared_size_is_rejected_without_disk_writes() {
+    let keys = make_keys();
+    let dir = test_dir("sec-chunk-overflow");
+    let inbox = dir.join("inbox");
+    fs::create_dir_all(&inbox).unwrap();
+    let small = b"12345678".to_vec();
+    let declared = sha256_hex(&small);
+    let (addr, join) = scripted_guest(&keys, move |mut s| {
+        let (id, _) = next_request(&mut s);
+        send_json(
+            &mut s,
+            FrameKind::FileBegin,
+            id,
+            0,
+            &FileBegin {
+                name: "small.bin".into(),
+                size: 8,
+                sha256: declared.clone(),
+                modified_unix_ms: 0,
+            },
+        );
+        // 声明仅 8 字节，却发送一个 60000 字节分片。
+        let big = vec![b'A'; MAX_CHUNK_PLAINTEXT];
+        let _ = s.send_frame(FrameKind::FileChunk, id, 1, &big);
+        send_json(
+            &mut s,
+            FrameKind::FileEnd,
+            id,
+            2,
+            &FileEnd {
+                size: 8,
+                sha256: declared.clone(),
+            },
+        );
+    });
+    let client = make_client(addr, &dir, &keys);
+    let err = client.pull("f-abcdefgh", &inbox).unwrap_err();
+    join.join().unwrap();
+    assert_eq!(err.code, "protocol_error");
+    assert!(inbox_entries(&inbox).is_empty());
+}
+
+#[test]
+fn truncated_file_stream_cleans_partial_temp_file() {
+    let keys = make_keys();
+    let dir = test_dir("sec-truncated");
+    let inbox = dir.join("inbox");
+    fs::create_dir_all(&inbox).unwrap();
+    let data = vec![b'Z'; 100];
+    let digest = sha256_hex(&data);
+    let (addr, join) = scripted_guest(&keys, move |mut s| {
+        let (id, _) = next_request(&mut s);
+        send_json(
+            &mut s,
+            FrameKind::FileBegin,
+            id,
+            0,
+            &FileBegin {
+                name: "partial.bin".into(),
+                size: 100,
+                sha256: digest.clone(),
+                modified_unix_ms: 0,
+            },
+        );
+        let _ = s.send_frame(FrameKind::FileChunk, id, 1, &data[..10]);
+        // 不发 FileEnd，直接断开。
+    });
+    let client = make_client(addr, &dir, &keys);
+    let err = client.pull("f-abcdefgh", &inbox).unwrap_err();
+    join.join().unwrap();
+    assert!(
+        matches!(err.code, "network_error" | "timeout" | "protocol_error"),
+        "unexpected code {}",
+        err.code
+    );
+    assert!(inbox_entries(&inbox).is_empty());
+}
+
+#[test]
+fn blocked_extension_policy_refuses_landing_before_any_temp_file() {
+    let keys = make_keys();
+    let dir = test_dir("sec-blocked-ext");
+    let inbox = dir.join("inbox");
+    let state = dir.join("state");
+    fs::create_dir_all(&inbox).unwrap();
+    fs::create_dir_all(&state).unwrap();
+    let (addr, join) = scripted_guest(&keys, move |mut s| {
+        let (id, _) = next_request(&mut s);
+        send_json(
+            &mut s,
+            FrameKind::FileBegin,
+            id,
+            0,
+            &FileBegin {
+                name: "setup.exe".into(),
+                size: 4,
+                sha256: sha256_hex(b"data"),
+                modified_unix_ms: 0,
+            },
+        );
+        let _ = s.recv_frame();
+    });
+    let mut cfg = default_host_config(addr, &inbox, &state, &keys);
+    cfg.blocked_extensions = vec![".exe".into()];
+    let client = HostClient::new(cfg).unwrap();
+    let err = client.pull("f-abcdefgh", &inbox).unwrap_err();
+    let _ = join.join();
+    assert_eq!(err.code, "blocked_file_type");
+    assert!(inbox_entries(&inbox).is_empty());
+}
+
+#[test]
+fn wrong_guest_static_key_is_rejected_before_application_request() {
+    let keys = make_keys();
+    let dir = test_dir("sec-wrong-guest-key");
+    let inbox = dir.join("inbox");
+    let state = dir.join("state");
+    fs::create_dir_all(&inbox).unwrap();
+    fs::create_dir_all(&state).unwrap();
+    let (addr, join) = scripted_guest(&keys, |mut s| {
+        // 宿主机若在认证失败后仍发送应用数据，这里就会读到；用超时避免测试挂起。
+        let _ = s.set_timeouts(Some(Duration::from_millis(600)), Some(Duration::from_millis(600)));
+        assert!(s.recv_frame().is_err(), "认证失败后宿主机不得发送应用帧");
+    });
+    let mut cfg = default_host_config(addr, &inbox, &state, &keys);
+    let (_, wrong_pub) = generate_keypair().unwrap();
+    cfg.guest_public_key = hex::encode(wrong_pub);
+    let client = HostClient::new(cfg).unwrap();
+    let err = client.list().unwrap_err();
+    join.join().unwrap();
+    assert_eq!(err.code, "peer_auth_failed");
+    assert!(inbox_entries(&inbox).is_empty());
+}
+
+#[test]
+fn malformed_control_json_and_absurd_blob_size_are_rejected() {
+    let keys = make_keys();
+    let dir = test_dir("sec-bad-control");
+    let inbox = dir.join("inbox");
+    let state = dir.join("state");
+    fs::create_dir_all(&inbox).unwrap();
+    fs::create_dir_all(&state).unwrap();
+    let (addr, join) = scripted_guest(&keys, move |mut s| {
+        let (id, _) = next_request(&mut s);
+        let _ = s.send_frame(FrameKind::ControlJson, id, 0, b"{not-json");
+    });
+    let cfg = default_host_config(addr, &inbox, &state, &keys);
+    let err = HostClient::new(cfg).unwrap().list().unwrap_err();
+    join.join().unwrap();
+    assert_eq!(err.code, "protocol_error");
+
+    let (addr, join) = scripted_guest(&keys, move |mut s| {
+        let (id, _) = next_request(&mut s);
+        send_json(
+            &mut s,
+            FrameKind::BlobBegin,
+            id,
+            0,
+            &BlobBegin {
+                mime: "image/png".into(),
+                size: 100 * 1024 * 1024,
+                sha256: sha256_hex(b"png"),
+                image_width: 640,
+                image_height: 480,
+            },
+        );
+        let _ = s.recv_frame();
+    });
+    let cfg = default_host_config(addr, &inbox, &state, &keys);
+    let err = HostClient::new(cfg)
+        .unwrap()
+        .capture("w-abcdefgh")
+        .unwrap_err();
+    let _ = join.join();
+    assert_eq!(err.code, "protocol_error");
+}
+
+#[test]
+fn ledger_rejects_tampered_physical_filenames() {
+    let dir = test_dir("sec-ledger");
+    let state = dir.join("state");
+    fs::create_dir_all(&state).unwrap();
+    let bad = serde_json::json!({
+        "version": 1,
+        "records": [{
+            "inbox_id": "i-abcdefgh",
+            "file_name": "..\\escape.txt",
+            "size_bytes": 1,
+            "sha256": "a".repeat(64),
+            "motw_verified": true,
+            "created_unix_ms": 1,
+            "category": "other",
+            "source_id": "f-abcdefgh"
+        }]
+    });
+    fs::write(state.join("ledger.json"), serde_json::to_vec(&bad).unwrap()).unwrap();
+    let err = load_ledger(&state).unwrap_err();
+    assert_eq!(err.code, "ledger_error");
+
+    let reserved = serde_json::json!({
+        "version": 1,
+        "records": [{
+            "inbox_id": "i-abcdefgh",
+            "file_name": "CON.txt",
+            "size_bytes": 1,
+            "sha256": "a".repeat(64),
+            "motw_verified": true,
+            "created_unix_ms": 1,
+            "category": "other",
+            "source_id": "f-abcdefgh"
+        }]
+    });
+    fs::write(state.join("ledger.json"), serde_json::to_vec(&reserved).unwrap()).unwrap();
+    assert_eq!(load_ledger(&state).unwrap_err().code, "ledger_error");
+}
+
+#[test]
+fn motw_requires_ads_capable_volume_and_roundtrips() {
+    let dir = test_dir("sec-motw");
+    let file = dir.join("sample.bin");
+    fs::write(&file, b"data").unwrap();
+    assert!(!has_valid_motw(&file));
+    write_and_verify_motw(&file).unwrap();
+    assert!(has_valid_motw(&file));
+    let text = ads_text(&file);
+    assert!(text.contains("ZoneId=3"));
+    assert_eq!(fs::read(&file).unwrap(), b"data");
+}
+
+#[test]
+fn malicious_begin_name_is_sanitized_before_temp_or_publish_paths() {
+    let dir = test_dir("sec-name");
+    let inbox = dir.join("inbox");
+    fs::create_dir_all(&inbox).unwrap();
+    let raw = "C:\\Windows\\System32\\..\\..\\evil<>.txt:Stream";
+    let data = b"abc";
+    let hash = sha256_hex(data);
+    let mut txn = LandingTxn::begin(&inbox, 1024, raw, data.len() as u64, &hash, &[]).unwrap();
+    txn.write_chunk(data).unwrap();
+    let published = txn
+        .finish(&FileEnd {
+            size: data.len() as u64,
+            sha256: hash.clone(),
+        })
+        .unwrap();
+    assert_eq!(published.path.parent().unwrap(), inbox.as_path());
+    assert_eq!(published.file_name, "evil__.txt_Stream");
+    assert!(is_sha256_hex(&published.sha256));
+    assert!(has_valid_motw(&published.path));
+}
+
+// ---------------------------------------------------------------------------
+// 虚拟机端边界与事件驱动组件
+// ---------------------------------------------------------------------------
+
+fn raw_request(addr: SocketAddr, keys: &Keys, request: &GuestRequest) -> ErrorPayload {
+    let stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    stream.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut secure = host_handshake(stream, &keys.host_priv, &keys.guest_pub).unwrap();
+    let payload = serde_json::to_vec(request).unwrap();
+    secure.send_frame(FrameKind::ControlJson, 99, 0, &payload).unwrap();
+    let frame = secure.recv_frame().unwrap();
+    assert_eq!(frame.kind, FrameKind::Error, "预期虚拟机端返回错误帧");
+    serde_json::from_slice::<ErrorPayload>(&frame.payload).unwrap()
+}
+
+#[test]
+fn guest_rejects_forged_ids_and_arbitrary_paths_without_touching_outside_file() {
+    let keys = make_keys();
+    let dir = test_dir("sec-guest-boundary");
+    let downloads = dir.join("Downloads");
+    fs::create_dir_all(&downloads).unwrap();
+    let outside = dir.join("outside-secret.txt");
+    fs::write(&outside, b"DO-NOT-TOUCH").unwrap();
+    let cfg = default_guest_config("127.0.0.1:0", &downloads, &keys);
+    let guest = RunningGuest::start(cfg);
+
+    let path_attempt = raw_request(
+        guest.addr,
+        &keys,
+        &GuestRequest::Delete {
+            file_id: "..\\outside-secret.txt".into(),
+        },
+    );
+    assert_eq!(path_attempt.code, ErrorCode::BadRequest);
+    let pull_attempt = raw_request(
+        guest.addr,
+        &keys,
+        &GuestRequest::Pull {
+            file_id: "..\\outside-secret.txt".into(),
+        },
+    );
+    assert_eq!(pull_attempt.code, ErrorCode::BadRequest);
+    let forged_delete = raw_request(
+        guest.addr,
+        &keys,
+        &GuestRequest::Delete {
+            file_id: "f-abcdefgh".into(),
+        },
+    );
+    assert_eq!(forged_delete.code, ErrorCode::NotFound);
+    let forged_pull = raw_request(
+        guest.addr,
+        &keys,
+        &GuestRequest::Pull {
+            file_id: "f-abcdefgh".into(),
+        },
+    );
+    assert_eq!(forged_pull.code, ErrorCode::NotFound);
+    let bad_window = raw_request(
+        guest.addr,
+        &keys,
+        &GuestRequest::Capture {
+            window_id: "C:\\Windows\\explorer.exe".into(),
+        },
+    );
+    assert_eq!(bad_window.code, ErrorCode::BadRequest);
+    let bad_link = raw_request(
+        guest.addr,
+        &keys,
+        &GuestRequest::Submit {
+            url: "https://example.com/a\nInjected: yes".into(),
+            downloader: None,
+        },
+    );
+    assert_eq!(bad_link.code, ErrorCode::InvalidUrl);
+    assert_eq!(fs::read(&outside).unwrap(), b"DO-NOT-TOUCH");
+}
+
+#[test]
+fn active_marker_blocks_completion_even_when_preallocated_size_looks_final() {
+    let keys = make_keys();
+    let dir = test_dir("monitor-marker");
+    let downloads = dir.join("Downloads");
+    fs::create_dir_all(&downloads).unwrap();
+    let inbox = dir.join("inbox");
+    let state = dir.join("state");
+    fs::create_dir_all(&inbox).unwrap();
+    fs::create_dir_all(&state).unwrap();
+    let data = vec![0x5Au8; 128 * 1024];
+    let target = downloads.join("预分配电影.mp4");
+    fs::write(&target, &data).unwrap();
+    fs::write(downloads.join("预分配电影.mp4.xltd"), b"").unwrap();
+    let cfg = default_guest_config("127.0.0.1:0", &downloads, &keys);
+    let guest = RunningGuest::start(cfg);
+    let hcfg = default_host_config(guest.addr, &inbox, &state, &keys);
+    let client = HostClient::new(hcfg).unwrap();
+
+    let first = client.list().unwrap();
+    assert!(first.watcher_active);
+    let task = first
+        .tasks
+        .iter()
+        .find(|t| t.name == "预分配电影.mp4")
+        .expect("应识别出带活动标记的任务");
+    assert!(task.has_active_marker);
+    assert_eq!(task.size_bytes, data.len() as u64);
+    assert_ne!(task.state, vmferry::protocol::DownloadState::Complete);
+    assert_eq!(task.reason, vmferry::protocol::TaskReason::ActiveMarker);
+    let remote_id = task.remote_id.clone();
+
+    std::thread::sleep(Duration::from_millis(1300));
+    let still = client.list().unwrap();
+    let task = still.tasks.iter().find(|t| t.remote_id == remote_id).unwrap();
+    assert_ne!(task.state, vmferry::protocol::DownloadState::Complete);
+    assert!(task.has_active_marker);
+    let err = client.pull(&remote_id, &inbox).unwrap_err();
+    assert_eq!(err.code, "not_complete");
+    assert!(inbox_entries(&inbox).is_empty());
+
+    // 下载器移除占位标记后，仍需完整经过静默观察期才可完工。
+    fs::remove_file(downloads.join("预分配电影.mp4.xltd")).unwrap();
+    let immediate = client.list().unwrap();
+    let task = immediate.tasks.iter().find(|t| t.remote_id == remote_id).unwrap();
+    assert_ne!(task.state, vmferry::protocol::DownloadState::Complete);
+    std::thread::sleep(Duration::from_millis(1300));
+    let completed = client.list().unwrap();
+    let task = completed.tasks.iter().find(|t| t.remote_id == remote_id).unwrap();
+    assert_eq!(task.state, vmferry::protocol::DownloadState::Complete);
+    assert!(!task.stalled);
+    let published = client.pull(&remote_id, &inbox).unwrap();
+    assert_eq!(fs::read(&published.path).unwrap(), data);
+    assert!(has_valid_motw(&published.path));
+    assert_eq!(published.file_name, "预分配电影.mp4");
+    drop(guest);
+}
+
+#[test]
+fn directory_watcher_reports_events_without_polling() {
+    let dir = test_dir("watcher");
+    let (log, active) = start_directory_watcher(&dir).unwrap();
+    // 给监听线程一点时间进入阻塞式 ReadDirectoryChangesW；这只是测试同步，
+    // 生产环境的首次扫描会保守地重新开始静默观察期，不依赖这一瞬间的事件。
+    std::thread::sleep(Duration::from_millis(150));
+    fs::write(dir.join("new-file.txt"), b"x").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if log.event_time("new-file.txt").is_some() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "目录事件未在 3 秒内到达");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(active.load(std::sync::atomic::Ordering::SeqCst));
+}
+
+#[test]
+fn process_io_sampler_reads_current_test_process() {
+    let exe = std::env::current_exe().unwrap();
+    let name = exe.file_name().unwrap().to_string_lossy().into_owned();
+    let set = sample_process_io(&[name], Duration::from_millis(60));
+    let me = std::process::id();
+    let sample = set
+        .processes
+        .iter()
+        .find(|p| p.pid == me)
+        .expect("应采样到当前测试进程");
+    assert!(sample.io_accessible);
+    assert_eq!(set.io_unknown_processes, 0);
+}
+
+#[test]
+fn host_execution_path_has_no_listening_socket_code() {
+    let host_sources = [
+        ("host/mod.rs", include_str!("../src/host/mod.rs")),
+        ("host/client.rs", include_str!("../src/host/client.rs")),
+        ("host/session.rs", include_str!("../src/host/session.rs")),
+        ("host/mcp.rs", include_str!("../src/host/mcp.rs")),
+        ("host/landing.rs", include_str!("../src/host/landing.rs")),
+        ("host/ocr.rs", include_str!("../src/host/ocr.rs")),
+        ("host/cli.rs", include_str!("../src/host/cli.rs")),
+        ("bin/vmferry-host.rs", include_str!("../src/bin/vmferry-host.rs")),
+    ];
+    for (name, source) in host_sources {
+        for forbidden in ["TcpListener", ".listen(", "fn bind", "UdpSocket", "UnixListener"] {
+            assert!(
+                !source.contains(forbidden),
+                "{name} 不应包含监听套接字相关代码：{forbidden}"
+            );
+        }
+    }
+    // 宿主机端只使用出站 connect_timeout；MCP 使用标准输入输出。
+    assert!(include_str!("../src/host/client.rs").contains("TcpStream::connect_timeout"));
+    assert!(include_str!("../src/host/mcp.rs").contains("stdin.lock()"));
+    assert!(include_str!("../src/host/mcp.rs").contains("stdout.lock()"));
+}
