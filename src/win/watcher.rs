@@ -20,6 +20,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 const WATCH_BUFFER_BYTES: usize = 64 * 1024;
 const MAX_EVENT_KEYS: usize = 4096;
 const EVENT_KEY_TTL: Duration = Duration::from_secs(3600);
+const ERROR_NOTIFY_ENUM_DIR: i32 = 1022;
 
 /// 将相对路径归一化为“反斜杠分隔、全小写、无前导分隔符”的键。
 pub fn normalize_rel_key(raw: &str) -> String {
@@ -31,6 +32,7 @@ pub fn normalize_rel_key(raw: &str) -> String {
 #[derive(Default)]
 struct ActivityInner {
     events: HashMap<String, Instant>,
+    overflow_at: Option<Instant>,
 }
 
 /// 记录每个相对路径最近一次目录事件的单调时间。不保存文件内容或绝对路径。
@@ -63,6 +65,20 @@ impl ActivityLog {
             .lock()
             .ok()
             .and_then(|guard| guard.events.get(key).copied())
+    }
+
+    /// 监听缓冲区溢出时，Windows 会丢弃一批事件；记录全局活动时间，保守阻断完工。
+    pub fn record_overflow(&self) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.overflow_at = Some(Instant::now());
+        }
+    }
+
+    pub fn last_overflow(&self) -> Option<Instant> {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|guard| guard.overflow_at)
     }
 }
 
@@ -142,9 +158,21 @@ fn watch_loop(handle: HANDLE, log: &ActivityLog) {
             )
         };
         if ok == 0 {
+            let code = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            if code == ERROR_NOTIFY_ENUM_DIR {
+                log.record_overflow();
+                std::thread::sleep(Duration::from_millis(20));
+                continue;
+            }
             break;
         }
         let total = (bytes_returned as usize).min(WATCH_BUFFER_BYTES);
+        if total == 0 {
+            // 某些同步调用路径在缓冲区溢出时返回成功但 bytes_returned=0；同样按丢弃事件处理。
+            log.record_overflow();
+            std::thread::sleep(Duration::from_millis(20));
+            continue;
+        }
         if total < 12 {
             continue;
         }
@@ -179,5 +207,21 @@ fn watch_loop(handle: HANDLE, log: &ActivityLog) {
             }
             offset = next_offset;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overflow_is_recorded_as_global_activity() {
+        let log = ActivityLog::new();
+        assert!(log.last_overflow().is_none());
+        log.record_overflow();
+        let first = log.last_overflow().expect("溢出必须留下时间戳");
+        std::thread::sleep(Duration::from_millis(2));
+        log.record_overflow();
+        assert!(log.last_overflow().unwrap() >= first);
     }
 }

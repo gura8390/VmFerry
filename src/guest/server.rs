@@ -169,6 +169,8 @@ impl GuestServer {
                         break;
                     }
                     eprintln!("[vmferry-guest] 接受连接失败：{}", e.kind());
+                    // 避免监听套接字持续出错（如句柄/资源耗尽）时无间隔空转刷日志。
+                    std::thread::sleep(Duration::from_millis(100));
                 }
             }
         }
@@ -220,20 +222,20 @@ fn dispatch(
     request: GuestRequest,
 ) -> Result<(), ErrorCode> {
     match request {
-        GuestRequest::Ping => {
+        GuestRequest::Ping {} => {
             let response = GuestResponse::Pong {
                 service_version: VERSION.to_string(),
                 protocol_version: u16::from(PROTOCOL_VERSION),
             };
             send_control(secure, req_id, &response)
         }
-        GuestRequest::List => handle_list(state, secure, req_id),
+        GuestRequest::List {} => handle_list(state, secure, req_id),
         GuestRequest::Submit { url, downloader } => {
             handle_submit(state, secure, req_id, &url, downloader.as_deref())
         }
         GuestRequest::Pull { file_id } => handle_pull(state, secure, req_id, &file_id),
         GuestRequest::Delete { file_id } => handle_delete(state, secure, req_id, &file_id),
-        GuestRequest::Windows => handle_windows(state, secure, req_id),
+        GuestRequest::Windows {} => handle_windows(state, secure, req_id),
         GuestRequest::Capture { window_id } => handle_capture(state, secure, req_id, &window_id),
         GuestRequest::Control { action } => handle_control(state, secure, req_id, action),
     }
@@ -246,14 +248,14 @@ fn handle_control(
     action: ControlAction,
 ) -> Result<(), ErrorCode> {
     match action {
-        ControlAction::Capabilities => send_control(
+        ControlAction::Capabilities {} => send_control(
             secure,
             req_id,
             &GuestResponse::ControlInfo {
                 info: state.control.info(),
             },
         ),
-        ControlAction::Windows => {
+        ControlAction::Windows {} => {
             let windows = state.control.windows()?;
             send_control(secure, req_id, &GuestResponse::ControlWindows { windows })
         }
@@ -281,6 +283,53 @@ fn handle_control(
                 .control
                 .launch(&program, &args, working_dir.as_deref())?;
             send_control(secure, req_id, &GuestResponse::ControlLaunched { pid })
+        }
+        ControlAction::UiaTree {
+            window_id,
+            max_nodes,
+        } => {
+            let (nodes, truncated) = state.control.uia_tree(&window_id, max_nodes)?;
+            send_control(
+                secure,
+                req_id,
+                &GuestResponse::ControlUiaTree { nodes, truncated },
+            )
+        }
+        ControlAction::UiaAct {
+            node_id,
+            operation,
+            value,
+        } => {
+            state
+                .control
+                .uia_act(&node_id, operation, value.as_deref())?;
+            send_control(
+                secure,
+                req_id,
+                &GuestResponse::ControlUiaAct { operation },
+            )
+        }
+        ControlAction::Shell {
+            command,
+            working_dir,
+            timeout_ms,
+        } => {
+            let output = state
+                .control
+                .shell(&command, working_dir.as_deref(), timeout_ms)?;
+            send_control(secure, req_id, &GuestResponse::ControlShell { output })
+        }
+        ControlAction::ClipboardGet {} => {
+            let (text, truncated) = state.control.clipboard_get()?;
+            send_control(
+                secure,
+                req_id,
+                &GuestResponse::ControlClipboard { text, truncated },
+            )
+        }
+        ControlAction::ClipboardSet { text } => {
+            let chars = state.control.clipboard_set(&text)?;
+            send_control(secure, req_id, &GuestResponse::ControlClipboardSet { chars })
         }
     }
 }
@@ -451,6 +500,7 @@ fn handle_pull(
             .find(|t| t.remote_id == file_id)
             .ok_or(ErrorCode::NotFound)?;
         if !computed.snapshot.watcher_active
+            || computed.snapshot.scan_truncated
             || task.state != DownloadState::Complete
             || !task.exists
             || task.has_active_marker
@@ -560,6 +610,7 @@ fn handle_delete(
             .find(|t| t.remote_id == file_id)
             .ok_or(ErrorCode::NotFound)?;
         if !computed.snapshot.watcher_active
+            || computed.snapshot.scan_truncated
             || task.state != DownloadState::Complete
             || !task.exists
             || task.has_active_marker

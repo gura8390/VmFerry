@@ -37,9 +37,23 @@ pub const MAX_CONTROL_ARG_BYTES: usize = 1024;
 pub const MAX_CONTROL_PROGRAM_BYTES: usize = 2048;
 pub const MAX_CONTROL_WAIT_MS: u64 = 10_000;
 pub const MAX_CONTROL_DRAG_MS: u64 = 5_000;
-pub const MAX_CONTROL_FRAMES: usize = 32;
-pub const CONTROL_FRAME_TTL_SECS: u64 = 300;
+pub const MAX_CONTROL_FRAMES: usize = 64;
+/// 宿主机会话内的持久控制帧滑动过期时间（每次成功 act 续期）。
+pub const CONTROL_FRAME_TTL_SECS: u64 = 1800;
 pub const MAX_CONTROL_WINDOW_TOKENS: usize = 1024;
+pub const MAX_UIA_NODES: usize = 200;
+pub const UIA_MAX_DEPTH: usize = 12;
+pub const MAX_UIA_VALUE_BYTES: usize = 4096;
+pub const UIA_NODE_TTL_SECS: u64 = 1800;
+pub const MAX_UIA_NODES_REGISTRY: usize = 1024;
+pub const MAX_SHELL_COMMAND_BYTES: usize = 8192;
+pub const MIN_SHELL_TIMEOUT_MS: u32 = 100;
+pub const MAX_SHELL_TIMEOUT_MS: u32 = 120_000;
+pub const DEFAULT_SHELL_TIMEOUT_MS: u32 = 30_000;
+pub const MAX_SHELL_OUTPUT_CHARS: usize = 2000;
+pub const MAX_SHELL_STREAM_BYTES: usize = 65_536;
+pub const MAX_CLIPBOARD_BYTES: usize = 16_384;
+pub const MAX_CLIPBOARD_GET_CHARS: usize = 4096;
 
 /// 由虚拟机端回传、宿主机按固定中文解释的结构化错误码。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,6 +80,13 @@ pub enum ErrorCode {
     InputFailed,
     InvalidKey,
     OutOfBounds,
+    UiaUnavailable,
+    UiaNodeNotFound,
+    UiaUnsupported,
+    UiaActionFailed,
+    ShellFailed,
+    ClipboardUnavailable,
+    ClipboardBusy,
     TooLarge,
     UnsupportedProtocol,
     Internal,
@@ -95,6 +116,13 @@ impl ErrorCode {
             Self::InputFailed => "虚拟机端注入鼠标或键盘输入失败",
             Self::InvalidKey => "按键名称无效或不支持",
             Self::OutOfBounds => "动作坐标超出当前观察画面的范围，请重新 observe",
+            Self::UiaUnavailable => "虚拟机端 UI Automation 不可用或无法取得控件树",
+            Self::UiaNodeNotFound => "UIA 控件节点不存在或控件树已刷新，请重新获取控件树",
+            Self::UiaUnsupported => "该控件不支持所请求的 UIA 语义动作",
+            Self::UiaActionFailed => "虚拟机端执行 UIA 语义动作失败",
+            Self::ShellFailed => "虚拟机端无法启动或执行命令",
+            Self::ClipboardUnavailable => "虚拟机端剪贴板不可用",
+            Self::ClipboardBusy => "虚拟机端剪贴板正被其他程序占用，请稍后重试",
             Self::TooLarge => "请求或文件超过大小上限",
             Self::UnsupportedProtocol => "协议版本不受支持",
             Self::Internal => "虚拟机端内部错误",
@@ -396,10 +424,10 @@ pub fn validate_launch_args(
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "action", rename_all = "snake_case")]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ControlAction {
-    Capabilities,
-    Windows,
+    Capabilities {},
+    Windows {},
     Observe {
         #[serde(default)]
         window_id: Option<String>,
@@ -415,13 +443,35 @@ pub enum ControlAction {
         #[serde(default)]
         working_dir: Option<String>,
     },
+    UiaTree {
+        window_id: String,
+        #[serde(default)]
+        max_nodes: Option<u32>,
+    },
+    UiaAct {
+        node_id: String,
+        operation: UiaAction,
+        #[serde(default)]
+        value: Option<String>,
+    },
+    Shell {
+        command: String,
+        #[serde(default)]
+        working_dir: Option<String>,
+        #[serde(default)]
+        timeout_ms: Option<u32>,
+    },
+    ClipboardGet {},
+    ClipboardSet {
+        text: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case")]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum GuestRequest {
-    Ping,
-    List,
+    Ping {},
+    List {},
     Submit {
         url: String,
         #[serde(default)]
@@ -433,7 +483,7 @@ pub enum GuestRequest {
     Delete {
         file_id: String,
     },
-    Windows,
+    Windows {},
     Capture {
         window_id: String,
     },
@@ -443,7 +493,7 @@ pub enum GuestRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case")]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum GuestResponse {
     Pong {
         service_version: String,
@@ -474,6 +524,23 @@ pub enum GuestResponse {
     },
     ControlLaunched {
         pid: u32,
+    },
+    ControlUiaTree {
+        nodes: Vec<UiaNodeInfo>,
+        truncated: bool,
+    },
+    ControlUiaAct {
+        operation: UiaAction,
+    },
+    ControlShell {
+        output: ShellOutput,
+    },
+    ControlClipboard {
+        text: String,
+        truncated: bool,
+    },
+    ControlClipboardSet {
+        chars: u32,
     },
 }
 
@@ -519,6 +586,150 @@ pub struct ControlInfo {
     pub max_steps: u32,
     pub max_seconds: u64,
     pub max_text_bytes: u32,
+    #[serde(default)]
+    pub monitors: Vec<MonitorInfo>,
+    #[serde(default)]
+    pub virtual_screen_x: i32,
+    #[serde(default)]
+    pub virtual_screen_y: i32,
+    #[serde(default)]
+    pub virtual_screen_width: u32,
+    #[serde(default)]
+    pub virtual_screen_height: u32,
+    #[serde(default)]
+    pub frame_ttl_secs: u64,
+    #[serde(default)]
+    pub max_frames: u32,
+    #[serde(default)]
+    pub max_uia_nodes: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MonitorInfo {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub primary: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiaAction {
+    Invoke,
+    SetValue,
+    Toggle,
+    Select,
+    Expand,
+    Collapse,
+    Focus,
+    ScrollIntoView,
+}
+
+impl UiaAction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Invoke => "invoke",
+            Self::SetValue => "set_value",
+            Self::Toggle => "toggle",
+            Self::Select => "select",
+            Self::Expand => "expand",
+            Self::Collapse => "collapse",
+            Self::Focus => "focus",
+            Self::ScrollIntoView => "scroll_into_view",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UiaRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UiaNodeInfo {
+    pub node_id: String,
+    pub depth: u32,
+    pub control_type: String,
+    pub name: String,
+    #[serde(default)]
+    pub automation_id: String,
+    #[serde(default)]
+    pub value: Option<String>,
+    pub enabled: bool,
+    pub offscreen: bool,
+    pub focused: bool,
+    pub focusable: bool,
+    pub bounds: UiaRect,
+    pub actions: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShellOutput {
+    #[serde(default)]
+    pub exit_code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+    pub timed_out: bool,
+    pub truncated: bool,
+    pub duration_ms: u64,
+}
+
+/// 校验 UIA 语义动作的参数：仅 set_value 允许且必须提供不超过 4096 字节的值。
+pub fn validate_uia_act(action: UiaAction, value: Option<&str>) -> Result<(), &'static str> {
+    match (action, value) {
+        (UiaAction::SetValue, Some(v)) => {
+            if v.len() > MAX_UIA_VALUE_BYTES {
+                return Err("value 超过 4096 字节上限");
+            }
+            if v.contains('\0') {
+                return Err("value 不允许 NUL 字符");
+            }
+            Ok(())
+        }
+        (UiaAction::SetValue, None) => Err("set_value 动作必须提供 value"),
+        (_, Some(_)) => Err("只有 set_value 动作可以携带 value"),
+        (_, None) => Ok(()),
+    }
+}
+
+/// 校验虚拟机内 shell 请求；命令以独立参数通过 PowerShell 编码执行，不拼接 shell 命令行。
+pub fn validate_shell_args(
+    command: &str,
+    working_dir: Option<&str>,
+    timeout_ms: Option<u32>,
+) -> Result<(), &'static str> {
+    if command.trim().is_empty() || command.len() > MAX_SHELL_COMMAND_BYTES || command.contains('\0') {
+        return Err("command 不能为空、不能含 NUL 且不能超过 8192 字节");
+    }
+    if let Some(ms) = timeout_ms {
+        if !(MIN_SHELL_TIMEOUT_MS..=MAX_SHELL_TIMEOUT_MS).contains(&ms) {
+            return Err("timeout_ms 必须在 100 到 120000 之间");
+        }
+    }
+    if let Some(dir) = working_dir {
+        if dir.is_empty()
+            || dir.len() > MAX_CONTROL_PROGRAM_BYTES
+            || dir.chars().any(char::is_control)
+            || !Path::new(dir).is_absolute()
+        {
+            return Err("working_dir 必须是不含控制字符的绝对路径（最长 2048 字节）");
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_clipboard_set(text: &str) -> Result<(), &'static str> {
+    if text.len() > MAX_CLIPBOARD_BYTES {
+        return Err("剪贴板文本不能超过 16384 字节（UTF-8）");
+    }
+    if text.contains('\0') {
+        return Err("剪贴板文本不允许 NUL 字符");
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -589,6 +800,8 @@ pub enum TaskReason {
     DownloaderWriting,
     DownloaderIoUnknown,
     WatcherUnavailable,
+    ScanIncomplete,
+    ProcessMonitoringUnconfigured,
     Settled,
 }
 
@@ -600,6 +813,8 @@ impl TaskReason {
             Self::DownloaderWriting => "下载器进程仍有显著磁盘写入",
             Self::DownloaderIoUnknown => "下载器进程存在但无法读取其磁盘计数",
             Self::WatcherUnavailable => "下载目录事件监听不可用，拒绝判定完工",
+            Self::ScanIncomplete => "下载目录扫描不完整（条目/深度超限或目录不可读），无法确认无临时标记",
+            Self::ProcessMonitoringUnconfigured => "未配置下载器进程名，无法进行进程 I/O 监控，拒绝判定完工",
             Self::Settled => "无临时标记、连续静默且下载器无显著写入",
         }
     }
@@ -640,6 +855,12 @@ pub struct MonitorSnapshot {
     pub settle_secs: u64,
     pub total_tasks: u32,
     pub truncated: bool,
+    /// 目录扫描是否因条目/深度上限或不可读目录而不完整（独立于任务列表截断）。
+    #[serde(default)]
+    pub scan_truncated: bool,
+    /// 是否配置了至少一个下载器/进程名用于进程 I/O 监控。
+    #[serde(default)]
+    pub process_monitoring_configured: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -690,10 +911,38 @@ mod tests {
     }
 
     #[test]
-    fn request_unknown_fields_are_ignored_but_unknown_ops_rejected() {
+    fn request_unknown_fields_and_unknown_ops_are_rejected() {
         let req: GuestRequest =
             serde_json::from_str(r#"{"op":"pull","file_id":"f-abcdefgh"}"#).unwrap();
         assert!(matches!(req, GuestRequest::Pull { .. }));
+        assert!(
+            serde_json::from_str::<GuestRequest>(
+                r#"{"op":"pull","file_id":"f-abcdefgh","extra":1}"#
+            )
+            .is_err(),
+            "请求结构必须拒绝未知字段"
+        );
+        let req: GuestRequest = serde_json::from_str(
+            r#"{"op":"control","action":{"action":"observe","window_id":null}}"#,
+        )
+        .unwrap_or_else(|_| panic!("observe 允许显式 null window_id"));
+        assert!(matches!(req, GuestRequest::Control { .. }));
+        assert!(
+            serde_json::from_str::<GuestRequest>(
+                r#"{"op":"control","action":{"action":"observe","extra":1}}"#
+            )
+            .is_err(),
+            "控制动作结构必须拒绝未知字段"
+        );
+        assert!(
+            serde_json::from_str::<GuestRequest>(
+                r#"{"op":"control","action":{"action":"windows","extra":1}}"#
+            )
+            .is_err()
+        );
+        assert!(serde_json::from_str::<GuestRequest>(r#"{"op":"windows","extra":1}"#).is_err());
+        assert!(serde_json::from_str::<GuestRequest>(r#"{"op":"ping","extra":1}"#).is_err());
+        assert!(serde_json::from_str::<GuestRequest>(r#"{"op":"windows"}"#).is_ok());
         assert!(serde_json::from_str::<GuestRequest>(r#"{"op":"delete_all"}"#).is_err());
         assert!(serde_json::from_str::<GuestRequest>(r#"{"op":"pull"}"#).is_err());
     }
@@ -773,5 +1022,49 @@ mod tests {
         let too_many = vec!["x".to_string(); MAX_CONTROL_ARG_COUNT + 1];
         assert!(validate_launch_args("C:\\Windows\\System32\\cmd.exe", &too_many, None).is_err());
         assert!(validate_launch_args("C:\\Windows\\System32\\cmd.exe", &[], Some("relative")).is_err());
+    }
+
+    #[test]
+    fn uia_shell_and_clipboard_requests_are_validated_and_roundtrip() {
+        assert!(validate_uia_act(UiaAction::Invoke, None).is_ok());
+        assert!(validate_uia_act(UiaAction::Invoke, Some("x")).is_err());
+        assert!(validate_uia_act(UiaAction::SetValue, None).is_err());
+        assert!(validate_uia_act(UiaAction::SetValue, Some("")).is_ok());
+        assert!(validate_uia_act(UiaAction::SetValue, Some("x\0y")).is_err());
+        assert!(validate_uia_act(
+            UiaAction::SetValue,
+            Some(&"a".repeat(MAX_UIA_VALUE_BYTES + 1))
+        )
+        .is_err());
+        let req: GuestRequest = serde_json::from_str(
+            r#"{"op":"control","action":{"action":"uia_act","node_id":"u-abcdefgh","operation":"invoke"}}"#,
+        )
+        .unwrap();
+        assert!(matches!(req, GuestRequest::Control { .. }));
+
+        validate_shell_args("Write-Output hello", None, None).unwrap();
+        validate_shell_args("Write-Output hello", Some(r"C:\Windows"), Some(100)).unwrap();
+        assert!(validate_shell_args("", None, None).is_err());
+        assert!(validate_shell_args("   ", None, None).is_err());
+        assert!(validate_shell_args("x\0y", None, None).is_err());
+        assert!(validate_shell_args(&"a".repeat(MAX_SHELL_COMMAND_BYTES + 1), None, None).is_err());
+        assert!(validate_shell_args("x", None, Some(99)).is_err());
+        assert!(validate_shell_args("x", None, Some(MAX_SHELL_TIMEOUT_MS + 1)).is_err());
+        assert!(validate_shell_args("x", Some("relative"), None).is_err());
+        let _: GuestRequest = serde_json::from_str(
+            r#"{"op":"control","action":{"action":"shell","command":"echo hi","timeout_ms":1000}}"#,
+        )
+        .unwrap();
+
+        validate_clipboard_set("").unwrap();
+        validate_clipboard_set("你好 clipboard").unwrap();
+        assert!(validate_clipboard_set(&"a".repeat(MAX_CLIPBOARD_BYTES + 1)).is_err());
+        assert!(validate_clipboard_set("a\0b").is_err());
+        let _: GuestRequest = serde_json::from_str(
+            r#"{"op":"control","action":{"action":"clipboard_set","text":"hello"}}"#,
+        )
+        .unwrap();
+        let _: GuestRequest =
+            serde_json::from_str(r#"{"op":"control","action":{"action":"clipboard_get"}}"#).unwrap();
     }
 }

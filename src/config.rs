@@ -688,11 +688,17 @@ pub struct SetupSummary {
 }
 
 fn default_ocr_program_if_present() -> String {
-    let candidate = r"D:\codex\01-桌面工具\OCR\dist\OCR\OCR.exe";
-    if Path::new(candidate).is_file() {
-        candidate.to_string()
-    } else {
-        String::new()
+    // 不在源码中写死个人/工作区路径：由调用方显式 --ocr-program 或环境变量提供。
+    match std::env::var("VMFERRY_OCR_PROGRAM") {
+        Ok(candidate) if !candidate.trim().is_empty() => {
+            let path = Path::new(&candidate);
+            if path.is_absolute() && path.is_file() {
+                candidate
+            } else {
+                String::new()
+            }
+        }
+        _ => String::new(),
     }
 }
 
@@ -701,7 +707,22 @@ pub fn create_instance(
     out_dir: &Path,
     guest_addr: &str,
     guest_download_dir: &str,
+    ocr_program: Option<&str>,
 ) -> Result<SetupSummary, AppError> {
+    let selected_ocr_program = match ocr_program {
+        Some(raw) if !raw.trim().is_empty() => {
+            let path = Path::new(raw);
+            if path.is_absolute() && path.is_file() {
+                raw.to_string()
+            } else {
+                return Err(AppError::config(
+                    "--ocr-program 必须是存在的 OCR 可执行文件绝对路径",
+                ));
+            }
+        }
+        Some(_) => String::new(),
+        None => default_ocr_program_if_present(),
+    };
     let addr = guest_addr
         .parse::<SocketAddr>()
         .map_err(|_| AppError::config("guest_addr 必须是“IP:端口”形式"))?;
@@ -745,7 +766,7 @@ pub fn create_instance(
         blocked_extensions: Vec::new(),
         ocr: OcrConfig {
             enabled: false,
-            program: default_ocr_program_if_present(),
+            program: selected_ocr_program,
             ..OcrConfig::default()
         },
         control: HostControlConfig::default(),
@@ -932,7 +953,8 @@ mod tests {
     #[test]
     fn create_instance_writes_new_pair_without_overwrite() {
         let dir = std::env::temp_dir().join(format!("vmferry-setup-test-{}", random_hex(6)));
-        let summary = create_instance(&dir, "127.0.0.1:51789", r"C:\VmFerryDownloads").unwrap();
+        let summary =
+            create_instance(&dir, "127.0.0.1:51789", r"C:\VmFerryDownloads", None).unwrap();
         let host = load_host_config(&summary.host_config).unwrap();
         assert_eq!(host.guest_addr, "127.0.0.1:51789");
         let guest = load_guest_config(&summary.guest_config, false).unwrap();
@@ -941,7 +963,9 @@ mod tests {
         assert!(!host.inbox_dir.starts_with(r"\\?\"));
         assert!(!host.state_dir.starts_with(r"\\?\"));
         assert!(!summary.host_config.to_string_lossy().starts_with(r"\\?\"));
-        assert!(create_instance(&dir, "127.0.0.1:51789", r"C:\VmFerryDownloads").is_err());
+        assert!(
+            create_instance(&dir, "127.0.0.1:51789", r"C:\VmFerryDownloads", None).is_err()
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

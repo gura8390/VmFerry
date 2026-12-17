@@ -6,9 +6,9 @@ use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
-    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits,
-    GetWindowDC, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CAPTUREBLT,
-    DIB_RGB_COLORS, HDC, SRCCOPY,
+    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, EnumDisplayMonitors,
+    GetDIBits, GetMonitorInfoW, GetWindowDC, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER,
+    BI_RGB, CAPTUREBLT, DIB_RGB_COLORS, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW, SRCCOPY,
 };
 use windows_sys::Win32::Storage::Xps::PrintWindow;
 use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
@@ -23,8 +23,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, GetWindowRect, GetWindowTextLengthW, GetWindowThreadProcessId, IsIconic,
     IsWindowVisible,
     SetForegroundWindow, SetWindowPos, ShowWindow, SwitchToThisWindow, CURSOR_SHOWING, CURSORINFO,
-    DI_NORMAL, HWND_TOP, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SW_MINIMIZE, SW_RESTORE, SW_SHOW,
+    DI_NORMAL, HWND_TOP, MONITORINFOF_PRIMARY, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN,
+    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
 };
 
 use crate::protocol::ErrorCode;
@@ -32,6 +33,7 @@ use crate::protocol::ErrorCode;
 const CAPTURE_FLAG_FULL_CONTENT: u32 = 2;
 const CAPTURE_FLAG_DEFAULT: u32 = 0;
 const MAX_CAPTURE_EDGE: i64 = 8192;
+const MAX_SCREEN_CAPTURE_EDGE: i64 = 16_384;
 
 /// 进程级 DPI 感知：越早调用越好，使 GDI 截图、窗口矩形与输入坐标统一为物理像素。
 pub fn set_dpi_awareness() {
@@ -48,6 +50,83 @@ pub fn primary_screen_size() -> (u32, u32) {
     } else {
         (0, 0)
     }
+}
+
+/// 完整虚拟桌面（所有显示器并集）在物理屏幕坐标系中的边界。
+pub fn virtual_screen_bounds() -> (i32, i32, u32, u32) {
+    unsafe {
+        let x = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let y = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        let width = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        let height = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        if width > 0 && height > 0 {
+            (x, y, width as u32, height as u32)
+        } else {
+            (0, 0, 0, 0)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MonitorRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub primary: bool,
+}
+
+struct MonitorEnumCtx {
+    out: Vec<MonitorRect>,
+}
+
+unsafe extern "system" fn monitor_enum_cb(
+    monitor: HMONITOR,
+    _hdc: HDC,
+    _rect: *mut RECT,
+    lparam: LPARAM,
+) -> windows_sys::Win32::Foundation::BOOL {
+    let ctx = &mut *(lparam as *mut MonitorEnumCtx);
+    if ctx.out.len() >= 16 {
+        return 0;
+    }
+    let mut info: MONITORINFOEXW = std::mem::zeroed();
+    info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+    if GetMonitorInfoW(monitor, &mut info as *mut MONITORINFOEXW as *mut MONITORINFO) == 0 {
+        return 1;
+    }
+    let r = info.monitorInfo.rcMonitor;
+    let width = i64::from(r.right) - i64::from(r.left);
+    let height = i64::from(r.bottom) - i64::from(r.top);
+    if width <= 0
+        || height <= 0
+        || width > MAX_SCREEN_CAPTURE_EDGE
+        || height > MAX_SCREEN_CAPTURE_EDGE
+    {
+        return 1;
+    }
+    ctx.out.push(MonitorRect {
+        x: r.left,
+        y: r.top,
+        width: width as u32,
+        height: height as u32,
+        primary: (info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY) != 0,
+    });
+    1
+}
+
+pub fn enumerate_monitors() -> Vec<MonitorRect> {
+    let mut ctx = MonitorEnumCtx { out: Vec::new() };
+    unsafe {
+        EnumDisplayMonitors(
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            Some(monitor_enum_cb),
+            (&mut ctx as *mut MonitorEnumCtx) as LPARAM,
+        );
+    }
+    ctx.out.sort_by_key(|m| (!m.primary, m.x, m.y));
+    ctx.out
 }
 
 #[derive(Debug, Clone)]
@@ -258,16 +337,16 @@ where
     outcome
 }
 
-/// 抓取主显示器桌面为 PNG（物理像素，含可见的桌面合成层，可选绘制光标）。
-pub fn capture_primary_screen_png(
+/// 抓取完整虚拟桌面（所有显示器并集）为 PNG（物理像素，含可见桌面层，可选绘制光标）。
+pub fn capture_virtual_screen_png(
     draw_cursor: bool,
     max_pixels: u64,
     max_bytes: u64,
 ) -> Result<CaptureImage, ErrorCode> {
-    let (width, height) = primary_screen_size();
+    let (origin_x, origin_y, width, height) = virtual_screen_bounds();
     let w = i64::from(width);
     let h = i64::from(height);
-    if w <= 0 || h <= 0 || w > MAX_CAPTURE_EDGE || h > MAX_CAPTURE_EDGE {
+    if w <= 0 || h <= 0 || w > MAX_SCREEN_CAPTURE_EDGE || h > MAX_SCREEN_CAPTURE_EDGE {
         return Err(ErrorCode::DesktopUnavailable);
     }
     let pixels = u64::from(width)
@@ -282,8 +361,8 @@ pub fn capture_primary_screen_png(
     }
     let outcome = capture_hdc_to_png(
         screen_dc,
-        0,
-        0,
+        origin_x,
+        origin_y,
         width,
         height,
         draw_cursor,
@@ -296,8 +375,8 @@ pub fn capture_primary_screen_png(
                 width as i32,
                 height as i32,
                 screen_dc,
-                0,
-                0,
+                origin_x,
+                origin_y,
                 SRCCOPY | CAPTUREBLT,
             ) != 0
         },

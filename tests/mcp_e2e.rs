@@ -139,7 +139,7 @@ fn mcp_stdio_full_workflow_and_persistence() {
     let tools = mcp.request("tools/list", json!({}));
     let tools = tools["result"]["tools"].as_array().unwrap();
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names.len(), 15);
+    assert_eq!(names.len(), 20);
     for required in [
         "vmferry_downloads_list",
         "vmferry_download_submit",
@@ -154,6 +154,11 @@ fn mcp_stdio_full_workflow_and_persistence() {
         "vmferry_vm_observe",
         "vmferry_vm_act",
         "vmferry_vm_launch",
+        "vmferry_vm_uia_tree",
+        "vmferry_vm_uia_act",
+        "vmferry_vm_shell",
+        "vmferry_vm_clipboard_get",
+        "vmferry_vm_clipboard_set",
     ] {
         assert!(names.contains(&required), "MCP 缺少工具 {required}");
     }

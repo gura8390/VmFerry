@@ -433,6 +433,28 @@ fn vm_control_full_desktop_flow_without_allowlist() {
     assert_eq!(info.value["limits"]["max_steps"], 24);
     assert_eq!(info.value["limits"]["max_seconds"], 30);
     assert_eq!(info.value["limits"]["max_text_bytes"], 4096);
+    assert_eq!(info.value["limits"]["max_frames"], 64);
+    assert_eq!(info.value["limits"]["max_uia_nodes"], 200);
+    assert!(info.value["limits"]["frame_ttl_secs"].as_u64().unwrap() >= 1800);
+    let monitors = info.value["monitors"].as_array().unwrap();
+    assert!(!monitors.is_empty(), "info 应返回至少一个显示器");
+    assert_eq!(
+        monitors.iter().filter(|m| m["primary"] == true).count(),
+        1
+    );
+    assert_eq!(info.value["capabilities"]["uia"], true);
+    assert_eq!(info.value["capabilities"]["shell"], true);
+    assert_eq!(info.value["capabilities"]["clipboard"], true);
+    assert_eq!(info.value["capabilities"]["multi_monitor"], true);
+    let virtual_screen = &info.value["virtual_screen"];
+    assert!(virtual_screen["width"].as_u64().unwrap() >= u64::from(screen_width));
+    assert!(virtual_screen["height"].as_u64().unwrap() >= u64::from(screen_height));
+    if monitors.len() == 1 {
+        assert_eq!(monitors[0]["width"], screen_width);
+        assert_eq!(monitors[0]["height"], screen_height);
+        assert_eq!(monitors[0]["x"], virtual_screen["x"]);
+        assert_eq!(monitors[0]["y"], virtual_screen["y"]);
+    }
     assert_eq!(info.value["policy"]["input_allowlist"], false);
     assert_eq!(info.value["policy"]["file_upload"], false);
     assert_eq!(info.value["policy"]["vm_side_confirmation"], false);
@@ -768,12 +790,186 @@ fn vm_control_full_desktop_flow_without_allowlist() {
         err.value["error"]["message"]
     );
 
+    // UIA 控件树与语义动作：读取按钮/文本框，ValuePattern 填值后用 InvokePattern 提交。
+    let tree = mcp.tool(
+        "vmferry_vm_uia_tree",
+        json!({"window_id": main_id, "max_nodes": 200}),
+    );
+    assert_eq!(tree.value["content_is_untrusted"], true);
+    let nodes = tree.value["nodes"].as_array().unwrap();
+    assert!(!nodes.is_empty(), "UIA 控件树为空");
+    let textbox_node = nodes
+        .iter()
+        .find(|n| {
+            n["actions"]
+                .as_array()
+                .map(|a| a.iter().any(|v| v == "set_value"))
+                .unwrap_or(false)
+        })
+        .expect("UIA 控件树未发现支持 set_value 的文本框")
+        .clone();
+    let textbox_node_id = textbox_node["node_id"].as_str().unwrap().to_string();
+    let button_node = nodes
+        .iter()
+        .find(|n| {
+            n["name"] == "提交并记录"
+                && n["actions"]
+                    .as_array()
+                    .map(|a| a.iter().any(|v| v == "invoke"))
+                    .unwrap_or(false)
+        })
+        .expect("UIA 控件树未发现“提交并记录”按钮或 invoke 动作")
+        .clone();
+    let button_node_id = button_node["node_id"].as_str().unwrap().to_string();
+    assert!(is_host_short_id(&json!(textbox_node_id), "u"));
+    assert!(is_host_short_id(&json!(button_node_id), "u"));
+    let uia_set = mcp.tool(
+        "vmferry_vm_uia_act",
+        json!({"node_id": textbox_node_id, "action": "set_value", "value": "UIA 自动填值 88"}),
+    );
+    assert_eq!(uia_set.value["action"], "set_value");
+    let uia_invoke = mcp.tool(
+        "vmferry_vm_uia_act",
+        json!({"node_id": button_node_id, "action": "invoke"}),
+    );
+    assert_eq!(uia_invoke.value["action"], "invoke");
+    let state = wait_state(&state_file, Duration::from_secs(6), |s| {
+        s.get("COUNT").map(|v| v == "4").unwrap_or(false)
+    });
+    assert_eq!(state.get("TEXT").map(String::as_str), Some("UIA 自动填值 88"));
+
+    // 文本框不支持 invoke：虚拟机端返回 uia_unsupported，宿主机会话移除该节点映射。
+    let err = mcp.tool_err(
+        "vmferry_vm_uia_act",
+        json!({"node_id": textbox_node_id, "action": "invoke"}),
+    );
+    assert_eq!(err.value["error"]["code"], "uia_unsupported");
+    let err = mcp.tool_err(
+        "vmferry_vm_uia_act",
+        json!({"node_id": button_node_id, "action": "invoke", "value": "x"}),
+    );
+    assert_eq!(err.value["error"]["code"], "invalid_argument");
+    let err = mcp.tool_err(
+        "vmferry_vm_uia_act",
+        json!({"node_id": button_node_id, "action": "set_value"}),
+    );
+    assert_eq!(err.value["error"]["code"], "invalid_argument");
+    let err = mcp.tool_err(
+        "vmferry_vm_uia_act",
+        json!({"node_id": button_node_id, "action": "not_an_action"}),
+    );
+    assert_eq!(err.value["error"]["code"], "invalid_argument");
+    let err = mcp.tool_err(
+        "vmferry_vm_uia_tree",
+        json!({"window_id": main_id, "max_nodes": 201}),
+    );
+    assert_eq!(err.value["error"]["code"], "invalid_argument");
+    let tree2 = mcp.tool("vmferry_vm_uia_tree", json!({"window_id": main_id}));
+    assert!(tree2.value["count"].as_u64().unwrap() >= 1);
+    let err = mcp.tool_err(
+        "vmferry_vm_uia_act",
+        json!({"node_id": button_node_id, "action": "invoke"}),
+    );
+    assert_eq!(err.value["error"]["code"], "unknown_id");
+
+    // Shell：编码命令、UTF-8 输出、退出码、stderr 与超时强杀。
+    let shell = mcp.tool(
+        "vmferry_vm_shell",
+        json!({"command": "Write-Output 'Shell 你好 42'; [Console]::Error.WriteLine('err 7'); exit 5"}),
+    );
+    assert_eq!(shell.value["exit_code"], 5);
+    assert_eq!(shell.value["timed_out"], false);
+    assert_eq!(shell.value["truncated"], false);
+    assert_eq!(shell.value["output_is_untrusted"], true);
+    assert!(
+        shell.value["stdout"].as_str().unwrap().contains("Shell 你好 42"),
+        "Shell stdout 异常：{}",
+        shell.value["stdout"]
+    );
+    assert!(
+        shell.value["stderr"].as_str().unwrap().contains("err 7"),
+        "Shell stderr 异常：{}",
+        shell.value["stderr"]
+    );
+    let timed = mcp.tool(
+        "vmferry_vm_shell",
+        json!({"command": "Start-Sleep -Seconds 5; Write-Output 'never'", "timeout_ms": 300}),
+    );
+    assert_eq!(timed.value["timed_out"], true);
+    assert_eq!(timed.value["exit_code"], Value::Null);
+    assert!(!timed.value["stdout"].as_str().unwrap().contains("never"));
+    assert!(
+        timed.value["duration_ms"].as_u64().unwrap() < 3000,
+        "超时命令未及时终止：{} ms",
+        timed.value["duration_ms"]
+    );
+    let workdir_str = dir.to_string_lossy().into_owned();
+    let wd = mcp.tool(
+        "vmferry_vm_shell",
+        json!({"command": "[Environment]::CurrentDirectory", "working_dir": workdir_str}),
+    );
+    assert_eq!(wd.value["exit_code"], 0);
+    assert_eq!(
+        wd.value["stdout"].as_str().unwrap().trim().to_ascii_lowercase(),
+        workdir_str.to_ascii_lowercase()
+    );
+    let err = mcp.tool_err(
+        "vmferry_vm_shell",
+        json!({"command": "Write-Output x", "working_dir": "relative-dir"}),
+    );
+    assert_eq!(err.value["error"]["code"], "invalid_argument");
+    let err = mcp.tool_err(
+        "vmferry_vm_shell",
+        json!({"command": "Write-Output x", "timeout_ms": 50}),
+    );
+    assert_eq!(err.value["error"]["code"], "invalid_argument");
+    let err = mcp.tool_err(
+        "vmferry_vm_shell",
+        json!({"command": "a".repeat(8193)}),
+    );
+    assert_eq!(err.value["error"]["code"], "invalid_argument");
+
+    // 虚拟机剪贴板：读取旧文本，写入 Unicode 文本、读回、清空并恢复。
+    let previous = mcp.tool("vmferry_vm_clipboard_get", json!({}));
+    let previous_text = previous.value["text"].as_str().unwrap().to_string();
+    let new_clip = "VmFerry 剪贴板 42\n第二行";
+    let clip_set = mcp.tool("vmferry_vm_clipboard_set", json!({"text": new_clip}));
+    assert_eq!(clip_set.value["set"], true);
+    assert_eq!(
+        clip_set.value["chars"].as_u64().unwrap(),
+        new_clip.chars().count() as u64
+    );
+    let clip_get = mcp.tool("vmferry_vm_clipboard_get", json!({}));
+    assert_eq!(clip_get.value["text"], new_clip);
+    assert_eq!(clip_get.value["truncated"], false);
+    assert_eq!(clip_get.value["content_is_untrusted"], true);
+    let clip_clear = mcp.tool("vmferry_vm_clipboard_set", json!({"text": ""}));
+    assert_eq!(clip_clear.value["chars"], 0);
+    let clip_empty = mcp.tool("vmferry_vm_clipboard_get", json!({}));
+    assert_eq!(clip_empty.value["text"], "");
+    mcp.tool("vmferry_vm_clipboard_set", json!({"text": previous_text}));
+    let err = mcp.tool_err(
+        "vmferry_vm_clipboard_set",
+        json!({"text": "a".repeat(16385)}),
+    );
+    assert_eq!(err.value["error"]["code"], "invalid_argument");
+    let err = mcp.tool_err(
+        "vmferry_vm_clipboard_set",
+        json!({"text": "ok", "extra": 1}),
+    );
+    assert_eq!(err.value["error"]["code"], "invalid_argument");
+
     let status = mcp.tool("vmferry_host_status", json!({}));
     assert_eq!(status.value["control_enabled"], true);
     assert!(status.value["counters"]["control_observes"].as_u64().unwrap() >= 6);
     assert!(status.value["counters"]["control_actions"].as_u64().unwrap() >= 6);
     assert_eq!(status.value["counters"]["control_launches"], 1);
     assert!(status.value["counters"]["control_window_lists"].as_u64().unwrap() >= 2);
+    assert!(status.value["counters"]["control_uia_trees"].as_u64().unwrap() >= 2);
+    assert!(status.value["counters"]["control_uia_actions"].as_u64().unwrap() >= 2);
+    assert_eq!(status.value["counters"]["control_shells"], 3);
+    assert!(status.value["counters"]["control_clipboard_gets"].as_u64().unwrap() >= 3);
+    assert!(status.value["counters"]["control_clipboard_sets"].as_u64().unwrap() >= 3);
     assert_eq!(mcp.finish().success(), true);
 }
 

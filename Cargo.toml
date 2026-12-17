@@ -1,6 +1,6 @@
 [package]
 name = "vmferry"
-version = "0.1.0-p1"
+version = "0.1.0-p2"
 edition = "2021"
 description = "Windows 宿主机与虚拟机之间的单向安全摆渡与下载监控工具"
 license = "MIT"
@@ -27,14 +27,23 @@ serde_json = "1"
 sha2 = "0.10"
 snow = { version = "0.9", default-features = false, features = ["default-resolver"] }
 toml = "0.8"
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_UI_Accessibility",
+] }
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_Storage_Xps",
+    "Win32_System_DataExchange",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_IO",
+    "Win32_System_JobObjects",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
     "Win32_System_Threading",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",

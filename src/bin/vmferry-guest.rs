@@ -19,8 +19,10 @@ const GUEST_USAGE: &str = r#"VmFerry 虚拟机端（vmferry-guest）— 只被�
   - 协议不接受任意路径，不跟随符号链接、目录联接或其他重解析点；
    - 仅抓取 process_names 与已配置下载器程序名对应进程的可见窗口；
    - 下载器只以“允许列表程序 + 固定参数 + 单独一个链接参数”启动，不经过 shell。
-   - 桌面控制默认关闭；guest.toml 的 [control] enabled=true 后被动执行宿主机发来的观察、
-     鼠标键盘与程序启动请求：不设应用/输入白名单，虚拟机内动作不需要确认；不提供文件上传。
+   - 虚拟机控制默认关闭；guest.toml 的 [control] enabled=true 后被动执行宿主机发来的完整控制请求：
+     多显示器桌面/任意窗口观察、鼠标键盘/拖拽/滚轮/Unicode/快捷键、窗口前台切换、
+     按绝对路径启动程序、UIA 控件树与语义动作、PowerShell 命令执行（Job Object 超时强杀）、
+     当前虚拟机会话剪贴板读写。不设应用/输入白名单，虚拟机内动作不需要确认；不提供文件上传。
 "#;
 
 fn fail(message: impl AsRef<str>) -> ! {

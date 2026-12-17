@@ -1,7 +1,6 @@
 //! 下载器进程枚举与磁盘读写速率按需采样。
 
 use std::collections::{HashMap, HashSet};
-use std::ffi::c_void;
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
@@ -205,7 +204,3 @@ pub fn sample_process_io(allowed_names: &[String], interval: Duration) -> Proces
         io_unknown_processes: unknown,
     }
 }
-
-/// 该符号仅用于在编译期固定 Windows 句柄类型，避免误把裸指针当整数处理。
-#[allow(dead_code)]
-fn _handle_is_pointer(_: *mut c_void) {}

@@ -3,5 +3,6 @@
 pub mod control;
 pub mod monitor;
 pub mod server;
+pub mod shell;
 
 pub use server::GuestServer;

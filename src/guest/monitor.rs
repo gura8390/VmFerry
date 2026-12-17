@@ -19,7 +19,7 @@ use crate::config::{is_reparse_attrs, GuestConfig};
 use crate::protocol::{
     now_unix_ms, DownloadState, MonitorSnapshot, RemoteTask, TaskReason, MAX_TASK_NAME_CHARS,
 };
-use crate::sanitize::{file_category, random_short_id, truncate_chars, FileCategory};
+use crate::sanitize::{file_category, random_short_id, truncate_chars};
 use crate::win::process::sample_process_io;
 use crate::win::watcher::{normalize_rel_key, ActivityLog};
 
@@ -92,6 +92,7 @@ struct TaskTrack {
     stamp: FileStamp,
     last_change: Instant,
     last_applied_event: Option<Instant>,
+    last_applied_overflow: Option<Instant>,
     completed: bool,
     had_marker: bool,
     last_seen_generation: u64,
@@ -158,13 +159,18 @@ impl MonitorTracker {
         let reader = match fs::read_dir(dir) {
             Ok(reader) => reader,
             Err(_) => {
-                if depth > 0 {
-                    out.truncated = true;
-                }
+                out.truncated = true;
                 return;
             }
         };
-        for entry in reader.flatten() {
+        for entry in reader {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(_) => {
+                    out.truncated = true;
+                    continue;
+                }
+            };
             if out.entries_seen >= max_entries {
                 out.truncated = true;
                 return;
@@ -174,7 +180,10 @@ impl MonitorTracker {
             let name = file_name.to_string_lossy().into_owned();
             let file_type = match entry.file_type() {
                 Ok(t) => t,
-                Err(_) => continue,
+                Err(_) => {
+                    out.truncated = true;
+                    continue;
+                }
             };
             if file_type.is_symlink() {
                 continue;
@@ -182,7 +191,10 @@ impl MonitorTracker {
             let path = entry.path();
             let meta = match fs::symlink_metadata(&path) {
                 Ok(m) => m,
-                Err(_) => continue,
+                Err(_) => {
+                    out.truncated = true;
+                    continue;
+                }
             };
             if is_reparse_attrs(&meta) {
                 // 符号链接、目录联接、挂载点等一律不跟随。
@@ -322,6 +334,9 @@ impl MonitorTracker {
         let downloader_writing =
             process_samples.downloader_write_bps > self.write_threshold_bps;
         let io_unknown = process_samples.io_unknown_processes;
+        let process_monitoring_configured = !proc_names.is_empty();
+        let overflow = self.activity.last_overflow();
+        let process_activity = downloader_writing || io_unknown > 0;
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
 
@@ -379,6 +394,7 @@ impl MonitorTracker {
                         Some(t) if Some(t) != track.last_applied_event => Some(t),
                         _ => None,
                     };
+                    let new_overflow = overflow.filter(|t| Some(*t) != track.last_applied_overflow);
                     if stamp_changed || marker_changed || new_event.is_some() {
                         track.completed = false;
                         if stamp_changed || marker_changed {
@@ -395,6 +411,13 @@ impl MonitorTracker {
                         track.stamp = stamp;
                         track.had_marker = task.has_marker;
                     }
+                    if let Some(t) = new_overflow {
+                        track.completed = false;
+                        if t > track.last_change {
+                            track.last_change = t.min(now);
+                        }
+                        track.last_applied_overflow = Some(t);
+                    }
                     track
                 }
                 None => {
@@ -405,8 +428,13 @@ impl MonitorTracker {
                             remote_id,
                             rel_path: task.rel_path.clone(),
                             stamp,
-                            last_change: event.map(|t| t.min(now)).unwrap_or(now),
+                            last_change: match (event, overflow) {
+                                (Some(a), Some(b)) => a.max(b).min(now),
+                                (Some(a), None) | (None, Some(a)) => a.min(now),
+                                (None, None) => now,
+                            },
                             last_applied_event: event,
+                            last_applied_overflow: overflow,
                             completed: false,
                             had_marker: task.has_marker,
                             last_seen_generation: generation,
@@ -417,6 +445,11 @@ impl MonitorTracker {
             };
             track.rel_path = task.rel_path.clone();
             track.last_seen_generation = generation;
+            // 瞬时采样到进程仍在写/无法读取时，对尚未完工的任务重置静默计时；
+            // 已完工任务不会因无关下载活动被反复回退。
+            if process_activity && !track.completed && now > track.last_change {
+                track.last_change = now;
+            }
             let quiet = now.saturating_duration_since(track.last_change).as_secs();
             let (state, reason) = if task.has_marker {
                 track.completed = false;
@@ -424,6 +457,12 @@ impl MonitorTracker {
             } else if !watcher_active {
                 track.completed = false;
                 (DownloadState::Verifying, TaskReason::WatcherUnavailable)
+            } else if scan.truncated {
+                track.completed = false;
+                (DownloadState::Verifying, TaskReason::ScanIncomplete)
+            } else if !process_monitoring_configured {
+                track.completed = false;
+                (DownloadState::Verifying, TaskReason::ProcessMonitoringUnconfigured)
             } else if track.completed {
                 (DownloadState::Complete, TaskReason::Settled)
             } else if quiet < self.settle_secs {
@@ -496,18 +535,14 @@ impl MonitorTracker {
             settle_secs: self.settle_secs,
             total_tasks,
             truncated,
+            scan_truncated: scan.truncated,
+            process_monitoring_configured,
         };
         ComputedMonitor {
             snapshot,
             paths_by_id,
         }
     }
-}
-
-/// 从目录扫描结果推导文件类别，仅供需要时复用。
-#[allow(dead_code)]
-pub fn category_of(name: &str) -> FileCategory {
-    file_category(name)
 }
 
 #[cfg(test)]

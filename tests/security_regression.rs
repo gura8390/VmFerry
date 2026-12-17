@@ -16,7 +16,8 @@ use vmferry::host::landing::{load_ledger, LandingTxn};
 use vmferry::protocol::{
     ActOutcome, BlobBegin, BlobEnd, ControlInfo, ControlStep, ControlWindowInfo, ErrorCode,
     ErrorPayload, FileBegin, FileEnd, FrameKind, GuestRequest, GuestResponse, ObserveMeta,
-    MAX_CHUNK_PLAINTEXT,
+    ShellOutput, UiaAction, UiaNodeInfo, UiaRect, MAX_CHUNK_PLAINTEXT, MAX_CLIPBOARD_GET_CHARS,
+    MAX_SHELL_OUTPUT_CHARS,
 };
 use vmferry::sanitize::{is_sha256_hex, sanitize_filename, sha256_hex};
 use vmferry::win::motw::{has_valid_motw, write_and_verify_motw};
@@ -651,7 +652,9 @@ fn active_marker_blocks_completion_even_when_preallocated_size_looks_final() {
     let target = downloads.join("预分配电影.mp4");
     fs::write(&target, &data).unwrap();
     fs::write(downloads.join("预分配电影.mp4.xltd"), b"").unwrap();
-    let cfg = default_guest_config("127.0.0.1:0", &downloads, &keys);
+    let mut cfg = default_guest_config("127.0.0.1:0", &downloads, &keys);
+    // 进程监控需显式配置进程名；使用一个当前不会运行的名称，以隔离目录/标记判定逻辑。
+    cfg.process_names = vec!["vmferry-no-such-downloader.exe".into()];
     let guest = RunningGuest::start(cfg);
     let hcfg = default_host_config(guest.addr, &inbox, &state, &keys);
     let client = HostClient::new(hcfg).unwrap();
@@ -773,7 +776,7 @@ fn guest_control_capabilities_and_window_list_are_strictly_validated() {
         assert!(matches!(
             req,
             GuestRequest::Control {
-                action: vmferry::protocol::ControlAction::Capabilities
+                action: vmferry::protocol::ControlAction::Capabilities {}
             }
         ));
         send_json(
@@ -789,6 +792,14 @@ fn guest_control_capabilities_and_window_list_are_strictly_validated() {
                     max_steps: 24,
                     max_seconds: 30,
                     max_text_bytes: 4096,
+                    monitors: Vec::new(),
+                    virtual_screen_x: 0,
+                    virtual_screen_y: 0,
+                    virtual_screen_width: 0,
+                    virtual_screen_height: 0,
+                    frame_ttl_secs: 1800,
+                    max_frames: 64,
+                    max_uia_nodes: 200,
                 },
             },
         );
@@ -864,6 +875,29 @@ fn guest_control_observe_forged_metadata_and_act_outcome_are_rejected() {
         .unwrap_err();
     join.join().unwrap();
     assert_eq!(err.code, "protocol_error");
+
+    // PNG IHDR 实际宽高必须与 BlobBegin 声明一致（防止用伪造尺寸让 AI 点错坐标）。
+    let forged_png = tiny_png();
+    let (addr, join) = scripted_guest(&keys, move |mut s| {
+        let (id, _) = next_request(&mut s);
+        let meta = ObserveMeta {
+            frame_id: "v-aaaaaaaa".into(),
+            window_id: None,
+            origin_x: 0,
+            origin_y: 0,
+            screen_width: 2,
+            screen_height: 2,
+            cursor_x: None,
+            cursor_y: None,
+            cursor_visible: false,
+        };
+        send_blob_frames(&mut s, id, &forged_png, 2, 2, Some(meta));
+    });
+    let err = make_client(addr, &dir, &keys)
+        .control_observe(None)
+        .unwrap_err();
+    join.join().unwrap();
+    assert_eq!(err.code, "integrity_failed");
 
     let (addr, join) = scripted_guest(&keys, move |mut s| {
         let (id, _) = next_request(&mut s);
@@ -970,4 +1004,241 @@ fn control_client_rejects_invalid_actions_and_ids_before_connecting() {
             .code,
         "invalid_argument"
     );
+    assert_eq!(
+        client.control_uia_tree("w-bad", 10).unwrap_err().code,
+        "invalid_argument"
+    );
+    assert_eq!(
+        client.control_uia_tree("w-abcdefgh", 201).unwrap_err().code,
+        "invalid_argument"
+    );
+    assert_eq!(
+        client.control_uia_act("u-bad", UiaAction::Invoke, None).unwrap_err().code,
+        "invalid_argument"
+    );
+    assert_eq!(
+        client
+            .control_uia_act("u-abcdefgh", UiaAction::SetValue, None)
+            .unwrap_err()
+            .code,
+        "invalid_argument"
+    );
+    assert_eq!(
+        client.control_shell("", None, None).unwrap_err().code,
+        "invalid_argument"
+    );
+    assert_eq!(
+        client.control_shell("echo x", None, Some(99)).unwrap_err().code,
+        "invalid_argument"
+    );
+    assert_eq!(
+        client
+            .control_shell("echo x", Some("relative"), None)
+            .unwrap_err()
+            .code,
+        "invalid_argument"
+    );
+    assert_eq!(
+        client
+            .control_shell(&"a".repeat(vmferry::protocol::MAX_SHELL_COMMAND_BYTES + 1), None, None)
+            .unwrap_err()
+            .code,
+        "invalid_argument"
+    );
+    assert_eq!(
+        client
+            .control_clipboard_set(&"a".repeat(vmferry::protocol::MAX_CLIPBOARD_BYTES + 1))
+            .unwrap_err()
+            .code,
+        "invalid_argument"
+    );
+}
+
+#[test]
+fn guest_uia_shell_and_clipboard_responses_are_strictly_validated() {
+    let keys = make_keys();
+    let dir = test_dir("sec-control-full");
+    let inbox = dir.join("inbox");
+    let state = dir.join("state");
+    fs::create_dir_all(&inbox).unwrap();
+    fs::create_dir_all(&state).unwrap();
+
+    let (addr, join) = scripted_guest(&keys, move |mut s| {
+        let (id, _) = next_request(&mut s);
+        send_json(
+            &mut s,
+            FrameKind::ControlJson,
+            id,
+            0,
+            &GuestResponse::ControlUiaTree {
+                nodes: vec![UiaNodeInfo {
+                    node_id: "u-aaaaaaaa".into(),
+                    depth: 0,
+                    control_type: "button".into(),
+                    name: "ok".into(),
+                    automation_id: String::new(),
+                    value: None,
+                    enabled: true,
+                    offscreen: false,
+                    focused: false,
+                    focusable: true,
+                    bounds: UiaRect {
+                        x: 0,
+                        y: 0,
+                        width: 10,
+                        height: 10,
+                    },
+                    actions: vec!["evil_action".into()],
+                }],
+                truncated: false,
+            },
+        );
+        let _ = s.recv_frame();
+    });
+    let err = make_client(addr, &dir, &keys)
+        .control_uia_tree("w-aaaaaaaa", 10)
+        .unwrap_err();
+    join.join().unwrap();
+    assert_eq!(err.code, "protocol_error");
+
+    let (addr, join) = scripted_guest(&keys, move |mut s| {
+        let (id, _) = next_request(&mut s);
+        send_json(
+            &mut s,
+            FrameKind::ControlJson,
+            id,
+            0,
+            &GuestResponse::ControlShell {
+                output: ShellOutput {
+                    exit_code: Some(0),
+                    stdout: "a".repeat(MAX_SHELL_OUTPUT_CHARS + 1),
+                    stderr: String::new(),
+                    timed_out: false,
+                    truncated: false,
+                    duration_ms: 1,
+                },
+            },
+        );
+        let _ = s.recv_frame();
+    });
+    let err = make_client(addr, &dir, &keys)
+        .control_shell("Write-Output x", None, None)
+        .unwrap_err();
+    join.join().unwrap();
+    assert_eq!(err.code, "protocol_error");
+
+    let (addr, join) = scripted_guest(&keys, move |mut s| {
+        let (id, _) = next_request(&mut s);
+        send_json(
+            &mut s,
+            FrameKind::ControlJson,
+            id,
+            0,
+            &GuestResponse::ControlClipboard {
+                text: "a".repeat(MAX_CLIPBOARD_GET_CHARS + 1),
+                truncated: true,
+            },
+        );
+        let _ = s.recv_frame();
+    });
+    let err = make_client(addr, &dir, &keys)
+        .control_clipboard_get()
+        .unwrap_err();
+    join.join().unwrap();
+    assert_eq!(err.code, "protocol_error");
+
+    let (addr, join) = scripted_guest(&keys, move |mut s| {
+        let (id, _) = next_request(&mut s);
+        send_json(
+            &mut s,
+            FrameKind::ControlJson,
+            id,
+            0,
+            &GuestResponse::ControlClipboardSet { chars: 99 },
+        );
+        let _ = s.recv_frame();
+    });
+    let err = make_client(addr, &dir, &keys)
+        .control_clipboard_set("hello")
+        .unwrap_err();
+    join.join().unwrap();
+    assert_eq!(err.code, "protocol_error");
+}
+
+#[test]
+fn monitor_blocks_completion_without_process_config_or_complete_scan() {
+    // 1) 未配置任何 process_names/downloaders 时，不接受“无 I/O 监控”的完工判定。
+    let keys = make_keys();
+    let dir = test_dir("monitor-no-proc");
+    let downloads = dir.join("Downloads");
+    let inbox = dir.join("inbox");
+    let state = dir.join("state");
+    for d in [&downloads, &inbox, &state] {
+        fs::create_dir_all(d).unwrap();
+    }
+    fs::write(downloads.join("manual.bin"), b"manual-download").unwrap();
+    let mut cfg = default_guest_config("127.0.0.1:0", &downloads, &keys);
+    cfg.settle_secs = 1;
+    cfg.stall_secs = 4;
+    assert!(cfg.process_names.is_empty());
+    let guest = RunningGuest::start(cfg);
+    let client = HostClient::new(default_host_config(guest.addr, &inbox, &state, &keys)).unwrap();
+    let first = client.list().unwrap();
+    assert!(!first.process_monitoring_configured);
+    let task = first
+        .tasks
+        .iter()
+        .find(|t| t.name == "manual.bin")
+        .expect("应扫描到 manual.bin");
+    assert_eq!(task.state, vmferry::protocol::DownloadState::Verifying);
+    assert_eq!(
+        task.reason,
+        vmferry::protocol::TaskReason::ProcessMonitoringUnconfigured
+    );
+    std::thread::sleep(Duration::from_millis(1250));
+    let later = client.list().unwrap();
+    let task = later.tasks.iter().find(|t| t.name == "manual.bin").unwrap();
+    assert_eq!(task.state, vmferry::protocol::DownloadState::Verifying);
+    let err = client.pull(&task.remote_id, &inbox).unwrap_err();
+    assert_eq!(err.code, "not_complete");
+    drop(guest);
+
+    // 2) 目录扫描被条目上限截断时，即使目标文件本身已静默超过 settle_secs，也不能完工/拉取。
+    let dir2 = test_dir("monitor-scan-truncated");
+    let downloads2 = dir2.join("Downloads");
+    let inbox2 = dir2.join("inbox");
+    let state2 = dir2.join("state");
+    for d in [&downloads2, &inbox2, &state2] {
+        fs::create_dir_all(d).unwrap();
+    }
+    fs::write(downloads2.join("aaa.bin"), b"pretend-final").unwrap();
+    fs::write(downloads2.join("aaa.bin.xltd"), b"").unwrap();
+    let mut cfg2 = default_guest_config("127.0.0.1:0", &downloads2, &keys);
+    cfg2.process_names = vec!["vmferry-no-such-downloader.exe".into()];
+    cfg2.max_scan_entries = 1;
+    cfg2.settle_secs = 1;
+    cfg2.stall_secs = 4;
+    let guest2 = RunningGuest::start(cfg2);
+    let client2 =
+        HostClient::new(default_host_config(guest2.addr, &inbox2, &state2, &keys)).unwrap();
+    let first = client2.list().unwrap();
+    assert!(first.scan_truncated, "条目上限应触发 scan_truncated");
+    assert!(
+        first.tasks.iter().all(|t| t.state != vmferry::protocol::DownloadState::Complete),
+        "扫描不完整时不得出现 complete 任务"
+    );
+    assert!(
+        first
+            .tasks
+            .iter()
+            .filter(|t| !t.has_active_marker && t.exists)
+            .all(|t| t.reason == vmferry::protocol::TaskReason::ScanIncomplete)
+    );
+    let task = first.tasks.first().expect("至少扫描到一个任务");
+    let err = client2.pull(&task.remote_id, &inbox2).unwrap_err();
+    assert_eq!(err.code, "not_complete");
+    std::thread::sleep(Duration::from_millis(1250));
+    let later = client2.list().unwrap();
+    assert!(later.tasks.iter().all(|t| t.state != vmferry::protocol::DownloadState::Complete));
+    drop(guest2);
 }

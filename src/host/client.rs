@@ -15,12 +15,14 @@ use crate::config::HostConfig;
 use crate::crypto::{host_handshake, SecureStream, TransportError};
 use crate::error::AppError;
 use crate::protocol::{
-    is_valid_window_geometry_ok, validate_control_steps, validate_launch_args, ActOutcome,
-    BlobBegin, BlobEnd, ControlAction, ControlInfo, ControlStep, ControlWindowInfo, ErrorPayload,
-    FileBegin, FileEnd, Frame, FrameKind, GuestRequest, GuestResponse, MonitorSnapshot,
-    ObserveMeta, WindowInfo, MAX_CONTROL_PLAINTEXT, MAX_CONTROL_SECONDS, MAX_CONTROL_STEPS,
-    MAX_CONTROL_TEXT_BYTES, MAX_ERROR_JSON, MAX_LIST_ENTRIES_HARD_LIMIT, MAX_META_JSON,
-    MAX_REQUEST_JSON, MAX_SCREENSHOT_BYTES_HARD_LIMIT,
+    is_valid_window_geometry_ok, validate_clipboard_set, validate_control_steps,
+    validate_launch_args, validate_shell_args, validate_uia_act, ActOutcome, BlobBegin, BlobEnd,
+    ControlAction, ControlInfo, ControlStep, ControlWindowInfo, ErrorPayload, FileBegin, FileEnd,
+    Frame, FrameKind, GuestRequest, GuestResponse, MonitorSnapshot, ObserveMeta, ShellOutput,
+    UiaAction, UiaNodeInfo, WindowInfo, MAX_CLIPBOARD_GET_CHARS, MAX_CONTROL_FRAMES,
+    MAX_CONTROL_PLAINTEXT, MAX_CONTROL_SECONDS, MAX_CONTROL_STEPS, MAX_CONTROL_TEXT_BYTES,
+    MAX_ERROR_JSON, MAX_LIST_ENTRIES_HARD_LIMIT, MAX_META_JSON, MAX_REQUEST_JSON,
+    MAX_SCREENSHOT_BYTES_HARD_LIMIT, MAX_SHELL_OUTPUT_CHARS, MAX_UIA_NODES, UIA_MAX_DEPTH,
 };
 use crate::sanitize::{
     constant_time_eq, is_sha256_hex, is_valid_downloader_name, is_valid_short_id,
@@ -31,6 +33,24 @@ use super::landing::{LandingTxn, PublishedFile, HOST_MAX_FILENAME_CHARS};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+
+/// 从 PNG 首个 IHDR 块读取实际宽高；不完整、非 PNG 或 IHDR 异常时返回 None。
+fn png_ihdr_dimensions(data: &[u8]) -> Option<(u32, u32)> {
+    if data.len() < 33 || &data[..8] != PNG_MAGIC {
+        return None;
+    }
+    let chunk_len = u32::from_be_bytes(data[8..12].try_into().ok()?);
+    if chunk_len != 13 || &data[12..16] != b"IHDR" {
+        return None;
+    }
+    let width = u32::from_be_bytes(data[16..20].try_into().ok()?);
+    let height = u32::from_be_bytes(data[20..24].try_into().ok()?);
+    if width == 0 || height == 0 {
+        None
+    } else {
+        Some((width, height))
+    }
+}
 
 fn protocol_error(message: &'static str) -> AppError {
     AppError::new("protocol_error", message)
@@ -202,7 +222,7 @@ impl HostClient {
     }
 
     pub fn ping(&self) -> Result<(String, u16), AppError> {
-        let (mut stream, req_id) = self.open_request(&GuestRequest::Ping)?;
+        let (mut stream, req_id) = self.open_request(&GuestRequest::Ping {})?;
         match self.read_control(&mut stream, req_id)? {
             GuestResponse::Pong {
                 service_version,
@@ -221,6 +241,9 @@ impl HostClient {
         }
         if snapshot.io_unknown_processes as usize > snapshot.processes.len().max(1) {
             return Err(protocol_error("虚拟机端快照的进程 I/O 状态不一致"));
+        }
+        if snapshot.scan_truncated {
+            snapshot.truncated = true;
         }
         let mut seen = HashSet::new();
         let mut tasks = Vec::with_capacity(snapshot.tasks.len().min(self.cfg.max_list_entries));
@@ -241,7 +264,7 @@ impl HostClient {
     }
 
     pub fn list(&self) -> Result<MonitorSnapshot, AppError> {
-        let (mut stream, req_id) = self.open_request(&GuestRequest::List)?;
+        let (mut stream, req_id) = self.open_request(&GuestRequest::List {})?;
         match self.read_control(&mut stream, req_id)? {
             GuestResponse::List { snapshot } => self.sanitize_snapshot(snapshot),
             _ => Err(protocol_error("列表响应类型不匹配")),
@@ -307,7 +330,7 @@ impl HostClient {
     }
 
     pub fn windows(&self) -> Result<Vec<WindowInfo>, AppError> {
-        let (mut stream, req_id) = self.open_request(&GuestRequest::Windows)?;
+        let (mut stream, req_id) = self.open_request(&GuestRequest::Windows {})?;
         let windows = match self.read_control(&mut stream, req_id)? {
             GuestResponse::Windows { windows } => windows,
             _ => return Err(protocol_error("窗口列表响应类型不匹配")),
@@ -403,6 +426,14 @@ impl HostClient {
                             "窗口截图数据校验失败或不是有效 PNG，已丢弃",
                         ));
                     }
+                    if png_ihdr_dimensions(&data)
+                        != Some((begin.image_width, begin.image_height))
+                    {
+                        return Err(AppError::new(
+                            "integrity_failed",
+                            "PNG 实际宽高与开始帧声明不一致，已丢弃",
+                        ));
+                    }
                     return Ok((
                         CaptureBlob {
                             png: data,
@@ -441,7 +472,7 @@ impl HostClient {
     }
 
     pub fn control_capabilities(&self) -> Result<ControlInfo, AppError> {
-        let (mut stream, req_id) = self.control_request(ControlAction::Capabilities)?;
+        let (mut stream, req_id) = self.control_request(ControlAction::Capabilities {})?;
         let info = match self.read_control(&mut stream, req_id)? {
             GuestResponse::ControlInfo { info } => info,
             _ => return Err(protocol_error("控制能力响应类型不匹配")),
@@ -451,14 +482,50 @@ impl HostClient {
             || info.max_text_bytes as usize > MAX_CONTROL_TEXT_BYTES
             || info.screen_width > 16_384
             || info.screen_height > 16_384
+            || info.monitors.len() > 16
+            || info.virtual_screen_width > 16_384
+            || info.virtual_screen_height > 16_384
+            || info.virtual_screen_x.unsigned_abs() > 1_000_000
+            || info.virtual_screen_y.unsigned_abs() > 1_000_000
+            || info.frame_ttl_secs == 0
+            || info.frame_ttl_secs > 86_400
+            || info.max_frames as usize > MAX_CONTROL_FRAMES
+            || info.max_uia_nodes as usize > MAX_UIA_NODES
         {
             return Err(protocol_error("虚拟机端返回的控制能力上限不合法"));
+        }
+        if info.enabled
+            && (info.monitors.is_empty()
+                || info.max_frames == 0
+                || info.max_uia_nodes == 0
+                || info.virtual_screen_width == 0
+                || info.virtual_screen_height == 0)
+        {
+            return Err(protocol_error("虚拟机端启用的控制能力缺少屏幕或帧上限"));
+        }
+        let mut primary_count = 0usize;
+        for monitor in &info.monitors {
+            if monitor.width == 0
+                || monitor.height == 0
+                || monitor.width > 16_384
+                || monitor.height > 16_384
+                || monitor.x.unsigned_abs() > 1_000_000
+                || monitor.y.unsigned_abs() > 1_000_000
+            {
+                return Err(protocol_error("虚拟机端返回的显示器几何非法"));
+            }
+            if monitor.primary {
+                primary_count += 1;
+            }
+        }
+        if info.enabled && primary_count != 1 {
+            return Err(protocol_error("虚拟机端返回的显示器主屏标记非法"));
         }
         Ok(info)
     }
 
     pub fn control_windows(&self) -> Result<Vec<ControlWindowInfo>, AppError> {
-        let (mut stream, req_id) = self.control_request(ControlAction::Windows)?;
+        let (mut stream, req_id) = self.control_request(ControlAction::Windows {})?;
         let windows = match self.read_control(&mut stream, req_id)? {
             GuestResponse::ControlWindows { windows } => windows,
             _ => return Err(protocol_error("控制窗口列表响应类型不匹配")),
@@ -511,14 +578,10 @@ impl HostClient {
         {
             return Err(protocol_error("桌面观察响应的屏幕尺寸字段非法"));
         }
-        if remote_window_id.is_none() {
-            if meta.origin_x != 0
-                || meta.origin_y != 0
-                || meta.screen_width != blob.width
-                || meta.screen_height != blob.height
-            {
-                return Err(protocol_error("桌面观察响应的原点或尺寸与图像不一致"));
-            }
+        if remote_window_id.is_none()
+            && (meta.screen_width != blob.width || meta.screen_height != blob.height)
+        {
+            return Err(protocol_error("桌面观察响应的尺寸与图像不一致"));
         }
         if meta.origin_x.unsigned_abs() > 1_000_000 || meta.origin_y.unsigned_abs() > 1_000_000 {
             return Err(protocol_error("桌面观察响应的图像原点超出合理范围"));
@@ -597,6 +660,153 @@ impl HostClient {
                 Ok(pid)
             }
             _ => Err(protocol_error("控制启动响应类型不匹配")),
+        }
+    }
+
+    pub fn control_uia_tree(
+        &self,
+        remote_window_id: &str,
+        max_nodes: u32,
+    ) -> Result<(Vec<UiaNodeInfo>, bool), AppError> {
+        if !is_valid_short_id(remote_window_id, "w") {
+            return Err(AppError::invalid("window_id 不是有效的虚拟机窗口短 ID"));
+        }
+        if !(1..=MAX_UIA_NODES as u32).contains(&max_nodes) {
+            return Err(AppError::invalid("max_nodes 必须在 1 到 200 之间"));
+        }
+        let (mut stream, req_id) = self.control_request(ControlAction::UiaTree {
+            window_id: remote_window_id.to_string(),
+            max_nodes: Some(max_nodes),
+        })?;
+        let (nodes, truncated) = match self.read_control(&mut stream, req_id)? {
+            GuestResponse::ControlUiaTree { nodes, truncated } => (nodes, truncated),
+            _ => return Err(protocol_error("UIA 控件树响应类型不匹配")),
+        };
+        if nodes.len() > max_nodes as usize {
+            return Err(protocol_error("UIA 控件树返回的节点数量超过请求上限"));
+        }
+        let mut seen = HashSet::new();
+        for node in &nodes {
+            if !is_valid_short_id(&node.node_id, "u") || !seen.insert(node.node_id.clone()) {
+                return Err(protocol_error("UIA 控件树包含无效或重复的节点 ID"));
+            }
+            if node.depth as usize >= UIA_MAX_DEPTH
+                || node.control_type.chars().count() > 64
+                || node.name.chars().count() > 200
+                || node.automation_id.chars().count() > 128
+                || node
+                    .value
+                    .as_deref()
+                    .map(|v| v.chars().count() > 512)
+                    .unwrap_or(false)
+                || node.bounds.width > 16_384
+                || node.bounds.height > 16_384
+                || node.bounds.x.unsigned_abs() > 1_000_000
+                || node.bounds.y.unsigned_abs() > 1_000_000
+                || node.actions.len() > 10
+            {
+                return Err(protocol_error("UIA 控件树节点字段超出协议上限"));
+            }
+            let mut action_seen = HashSet::new();
+            for action in &node.actions {
+                let known = matches!(
+                    action.as_str(),
+                    "invoke"
+                        | "set_value"
+                        | "toggle"
+                        | "select"
+                        | "expand"
+                        | "collapse"
+                        | "focus"
+                        | "scroll_into_view"
+                );
+                if !known || !action_seen.insert(action.clone()) {
+                    return Err(protocol_error("UIA 控件树节点包含未知或重复的动作"));
+                }
+            }
+        }
+        Ok((nodes, truncated))
+    }
+
+    pub fn control_uia_act(
+        &self,
+        remote_node_id: &str,
+        operation: UiaAction,
+        value: Option<&str>,
+    ) -> Result<(), AppError> {
+        if !is_valid_short_id(remote_node_id, "u") {
+            return Err(AppError::invalid("node_id 不是有效的 UIA 节点短 ID"));
+        }
+        validate_uia_act(operation, value).map_err(AppError::invalid)?;
+        let (mut stream, req_id) = self.control_request(ControlAction::UiaAct {
+            node_id: remote_node_id.to_string(),
+            operation,
+            value: value.map(|s| s.to_string()),
+        })?;
+        match self.read_control(&mut stream, req_id)? {
+            GuestResponse::ControlUiaAct { operation: got } if got == operation => Ok(()),
+            GuestResponse::ControlUiaAct { .. } => {
+                Err(protocol_error("UIA 动作响应与请求的动作不一致"))
+            }
+            _ => Err(protocol_error("UIA 动作响应类型不匹配")),
+        }
+    }
+
+    pub fn control_shell(
+        &self,
+        command: &str,
+        working_dir: Option<&str>,
+        timeout_ms: Option<u32>,
+    ) -> Result<ShellOutput, AppError> {
+        validate_shell_args(command, working_dir, timeout_ms).map_err(AppError::invalid)?;
+        let (mut stream, req_id) = self.control_request(ControlAction::Shell {
+            command: command.to_string(),
+            working_dir: working_dir.map(|s| s.to_string()),
+            timeout_ms,
+        })?;
+        let output = match self.read_control(&mut stream, req_id)? {
+            GuestResponse::ControlShell { output } => output,
+            _ => return Err(protocol_error("Shell 响应类型不匹配")),
+        };
+        if output.stdout.chars().count() > MAX_SHELL_OUTPUT_CHARS
+            || output.stderr.chars().count() > MAX_SHELL_OUTPUT_CHARS
+            || output.stdout.len() > MAX_SHELL_OUTPUT_CHARS * 4
+            || output.stderr.len() > MAX_SHELL_OUTPUT_CHARS * 4
+            || (output.timed_out && output.exit_code.is_some())
+        {
+            return Err(protocol_error("Shell 响应字段超出协议上限或自相矛盾"));
+        }
+        Ok(output)
+    }
+
+    pub fn control_clipboard_get(&self) -> Result<(String, bool), AppError> {
+        let (mut stream, req_id) = self.control_request(ControlAction::ClipboardGet {})?;
+        match self.read_control(&mut stream, req_id)? {
+            GuestResponse::ControlClipboard { text, truncated } => {
+                if text.chars().count() > MAX_CLIPBOARD_GET_CHARS
+                    || text.len() > MAX_CLIPBOARD_GET_CHARS * 4
+                {
+                    return Err(protocol_error("剪贴板响应文本超过协议上限"));
+                }
+                Ok((text, truncated))
+            }
+            _ => Err(protocol_error("剪贴板读取响应类型不匹配")),
+        }
+    }
+
+    pub fn control_clipboard_set(&self, text: &str) -> Result<u32, AppError> {
+        validate_clipboard_set(text).map_err(AppError::invalid)?;
+        let (mut stream, req_id) = self.control_request(ControlAction::ClipboardSet {
+            text: text.to_string(),
+        })?;
+        match self.read_control(&mut stream, req_id)? {
+            GuestResponse::ControlClipboardSet { chars } => {
+                if chars != text.chars().count() as u32 {
+                    return Err(protocol_error("剪贴板写入响应字符数与请求不一致"));
+                }
+                Ok(chars)
+            }
+            _ => Err(protocol_error("剪贴板写入响应类型不匹配")),
         }
     }
 

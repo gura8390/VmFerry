@@ -157,9 +157,9 @@ fn visible_downloader_window_capture_and_mcp_ocr_flow() {
     let plain_raw = serde_json::to_string(&plain.raw).unwrap();
     assert!(!plain_raw.contains("VmFerry 后台下载器测试窗口"));
 
-    // 如果本机存在工作区约定的本地 OCR 程序，再用它验证真实 OCR 参数模板（不依赖 PowerShell 模拟）。
-    let real_ocr = std::path::PathBuf::from(r"D:\codex\01-桌面工具\OCR\dist\OCR\OCR.exe");
-    if real_ocr.is_file() {
+    // 如环境变量提供了真实本地 OCR 程序，再用它验证真实 OCR 参数模板（不依赖 PowerShell 模拟）。
+    let real_ocr = std::env::var_os("VMFERRY_OCR_PROGRAM").map(std::path::PathBuf::from);
+    if let Some(real_ocr) = real_ocr.filter(|path| path.is_file()) {
         let real_cfg = OcrConfig {
             enabled: true,
             program: real_ocr.to_string_lossy().into_owned(),

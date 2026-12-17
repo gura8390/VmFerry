@@ -1,0 +1,24 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - name: 编译检查（含测试目标）
+        run: cargo check --locked --all-targets
+      - name: 无交互桌面依赖的自动化测试
+        shell: pwsh
+        run: |
+          $env:VMFERRY_TEST_ROOT = Join-Path $env:RUNNER_TEMP 'vmferry-ci'
+          cargo test --locked --lib --test mcp_e2e --test ocr_and_config --test security_regression -- --test-threads=1

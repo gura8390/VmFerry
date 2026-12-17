@@ -10,17 +10,19 @@ use std::time::{Duration, Instant};
 
 use crate::config::GuestConfig;
 use crate::protocol::{
-    ActOutcome, ControlInfo, ControlStep, ControlWindowInfo, ErrorCode, ObserveMeta,
-    MAX_CONTROL_FRAMES, MAX_CONTROL_SECONDS, MAX_CONTROL_STEPS, MAX_CONTROL_TEXT_BYTES,
+    validate_clipboard_set, validate_shell_args, validate_uia_act, ActOutcome, ControlInfo,
+    ControlStep, ControlWindowInfo, ErrorCode, MonitorInfo, ObserveMeta, ShellOutput, UiaAction,
+    UiaNodeInfo, DEFAULT_SHELL_TIMEOUT_MS, MAX_CONTROL_FRAMES, MAX_CONTROL_SECONDS,
+    MAX_CONTROL_STEPS, MAX_CONTROL_TEXT_BYTES, MAX_UIA_NODES, MAX_UIA_NODES_REGISTRY,
+    UIA_NODE_TTL_SECS,
 };
 use crate::sanitize::{is_valid_short_id, random_short_id};
-use crate::win::desktop::{
-    self, CaptureImage, WindowGeometry,
-};
-use crate::win::input;
+use crate::win::desktop::{self, CaptureImage, WindowGeometry};
+use crate::win::{clipboard, input, uia};
 
 const CONTROL_FRAME_TTL: Duration = Duration::from_secs(crate::protocol::CONTROL_FRAME_TTL_SECS);
-const WINDOW_TOKEN_TTL: Duration = Duration::from_secs(300);
+const WINDOW_TOKEN_TTL: Duration = Duration::from_secs(crate::protocol::CONTROL_FRAME_TTL_SECS);
+const UIA_NODE_TTL: Duration = Duration::from_secs(UIA_NODE_TTL_SECS);
 const WINDOW_TOKEN_LIMIT: usize = 1024;
 const CREATE_NEW_PROCESS_GROUP_FLAG: u32 = 0x0000_0200;
 
@@ -113,7 +115,7 @@ struct FrameEntry {
     origin_y: i32,
     width: u32,
     height: u32,
-    created: Instant,
+    last_used: Instant,
 }
 
 #[derive(Debug, Default)]
@@ -124,7 +126,7 @@ struct FrameRegistry {
 impl FrameRegistry {
     fn prune(&mut self, now: Instant) {
         self.frames
-            .retain(|_, frame| now.saturating_duration_since(frame.created) < CONTROL_FRAME_TTL);
+            .retain(|_, frame| now.saturating_duration_since(frame.last_used) < CONTROL_FRAME_TTL);
     }
 
     fn insert(&mut self, entry: FrameEntry, now: Instant) -> String {
@@ -133,7 +135,7 @@ impl FrameRegistry {
             let oldest = self
                 .frames
                 .iter()
-                .min_by_key(|(_, frame)| frame.created)
+                .min_by_key(|(_, frame)| frame.last_used)
                 .map(|(token, _)| token.clone());
             match oldest {
                 Some(token) => {
@@ -153,6 +155,44 @@ impl FrameRegistry {
     }
 }
 
+#[derive(Debug, Clone)]
+struct UiaTarget {
+    window_hwnd: usize,
+    window_pid: u32,
+    path: Vec<u32>,
+}
+
+#[derive(Debug, Clone)]
+struct UiaEntry {
+    target: UiaTarget,
+    last_used: Instant,
+}
+
+#[derive(Debug, Default)]
+struct UiaRegistry {
+    nodes: HashMap<String, UiaEntry>,
+}
+
+impl UiaRegistry {
+    fn prune(&mut self, now: Instant) {
+        self.nodes
+            .retain(|_, entry| now.saturating_duration_since(entry.last_used) < UIA_NODE_TTL);
+        while self.nodes.len() > MAX_UIA_NODES_REGISTRY {
+            let oldest = self
+                .nodes
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(token, _)| token.clone());
+            match oldest {
+                Some(token) => {
+                    self.nodes.remove(&token);
+                }
+                None => break,
+            }
+        }
+    }
+}
+
 pub struct ControlEngine {
     enabled: bool,
     max_windows: usize,
@@ -160,8 +200,11 @@ pub struct ControlEngine {
     max_bytes: u64,
     windows: Mutex<WindowRegistry>,
     frames: Mutex<FrameRegistry>,
+    uia: Mutex<UiaRegistry>,
     /// 串行化全部控制观察、输入与启动动作，避免多个请求交错操作鼠标键盘。
     input_lock: Mutex<()>,
+    /// 串行化命令执行，避免并发 shell 占用过多虚拟机资源。
+    shell_lock: Mutex<()>,
 }
 
 impl ControlEngine {
@@ -173,7 +216,9 @@ impl ControlEngine {
             max_bytes: cfg.max_screenshot_bytes,
             windows: Mutex::new(WindowRegistry::default()),
             frames: Mutex::new(FrameRegistry::default()),
+            uia: Mutex::new(UiaRegistry::default()),
             input_lock: Mutex::new(()),
+            shell_lock: Mutex::new(()),
         }
     }
 
@@ -191,6 +236,41 @@ impl ControlEngine {
         } else {
             (0, 0)
         };
+        let mut monitors: Vec<MonitorInfo> = Vec::new();
+        let (mut virtual_x, mut virtual_y, mut virtual_width, mut virtual_height) =
+            (0i32, 0i32, 0u32, 0u32);
+        if self.enabled {
+            let raw = desktop::enumerate_monitors();
+            if raw.is_empty() && screen_width > 0 && screen_height > 0 {
+                monitors.push(MonitorInfo {
+                    x: 0,
+                    y: 0,
+                    width: screen_width,
+                    height: screen_height,
+                    primary: true,
+                });
+            } else {
+                for monitor in raw {
+                    monitors.push(MonitorInfo {
+                        x: monitor.x,
+                        y: monitor.y,
+                        width: monitor.width,
+                        height: monitor.height,
+                        primary: monitor.primary,
+                    });
+                }
+            }
+            let bounds = desktop::virtual_screen_bounds();
+            if bounds.2 > 0 && bounds.3 > 0 {
+                virtual_x = bounds.0;
+                virtual_y = bounds.1;
+                virtual_width = bounds.2;
+                virtual_height = bounds.3;
+            } else if screen_width > 0 && screen_height > 0 {
+                virtual_width = screen_width;
+                virtual_height = screen_height;
+            }
+        }
         ControlInfo {
             enabled: self.enabled,
             screen_width,
@@ -198,6 +278,14 @@ impl ControlEngine {
             max_steps: MAX_CONTROL_STEPS as u32,
             max_seconds: MAX_CONTROL_SECONDS,
             max_text_bytes: MAX_CONTROL_TEXT_BYTES as u32,
+            monitors,
+            virtual_screen_x: virtual_x,
+            virtual_screen_y: virtual_y,
+            virtual_screen_width: virtual_width,
+            virtual_screen_height: virtual_height,
+            frame_ttl_secs: crate::protocol::CONTROL_FRAME_TTL_SECS,
+            max_frames: MAX_CONTROL_FRAMES as u32,
+            max_uia_nodes: MAX_UIA_NODES as u32,
         }
     }
 
@@ -237,7 +325,7 @@ impl ControlEngine {
         ) = match window_id {
             None => {
                 let image =
-                    desktop::capture_primary_screen_png(true, self.max_pixels, self.max_bytes)?;
+                    desktop::capture_virtual_screen_png(true, self.max_pixels, self.max_bytes)?;
                 (None, image, None)
             }
             Some(token) => {
@@ -255,6 +343,10 @@ impl ControlEngine {
                     self.max_pixels,
                     self.max_bytes,
                 )?;
+                {
+                    let mut registry = self.windows.lock().map_err(|_| ErrorCode::Internal)?;
+                    let _ = registry.token_for(key, Instant::now());
+                }
                 let frame_window = FrameWindow {
                     hwnd: key.0,
                     pid: key.1,
@@ -279,7 +371,7 @@ impl ControlEngine {
                     origin_y: image.origin_y,
                     width: image.width,
                     height: image.height,
-                    created: now,
+                    last_used: now,
                 },
                 now,
             )
@@ -355,12 +447,17 @@ impl ControlEngine {
         let _guard = self.input_lock.lock().map_err(|_| ErrorCode::Internal)?;
         let frame = {
             let mut frames = self.frames.lock().map_err(|_| ErrorCode::Internal)?;
-            frames.prune(Instant::now());
-            frames
+            let now = Instant::now();
+            frames.prune(now);
+            let frame = frames
                 .frames
                 .get(frame_id)
                 .cloned()
-                .ok_or(ErrorCode::FrameExpired)?
+                .ok_or(ErrorCode::FrameExpired)?;
+            if let Some(entry) = frames.frames.get_mut(frame_id) {
+                entry.last_used = now;
+            }
+            frame
         };
         let total = steps.len() as u32;
         let has_input = steps.iter().any(|s| !matches!(s, ControlStep::Wait { .. }));
@@ -532,11 +629,120 @@ impl ControlEngine {
         let child = command.spawn().map_err(|_| ErrorCode::LaunchFailed)?;
         Ok(child.id())
     }
-}
 
-/// 供 server 使用：把内部 `frame_id`/元数据直接序列化交给观察响应。
-#[allow(dead_code)]
-fn _assert_send_sync() {
-    fn assert_send_sync<T: Send + Sync>() {}
-    assert_send_sync::<ControlEngine>();
+    pub fn uia_tree(
+        &self,
+        window_id: &str,
+        max_nodes: Option<u32>,
+    ) -> Result<(Vec<UiaNodeInfo>, bool), ErrorCode> {
+        self.ensure_enabled()?;
+        if !is_valid_short_id(window_id, "w") {
+            return Err(ErrorCode::BadRequest);
+        }
+        let max_nodes = match max_nodes {
+            Some(n) if (1..=MAX_UIA_NODES as u32).contains(&n) => n as usize,
+            Some(_) => return Err(ErrorCode::BadRequest),
+            None => 80,
+        };
+        let _guard = self.input_lock.lock().map_err(|_| ErrorCode::Internal)?;
+        let now = Instant::now();
+        let key = {
+            let registry = self.windows.lock().map_err(|_| ErrorCode::Internal)?;
+            registry.resolve(window_id).ok_or(ErrorCode::WindowNotFound)?
+        };
+        if desktop::window_geometry(key.0, key.1).is_none() {
+            return Err(ErrorCode::WindowNotFound);
+        }
+        {
+            let mut registry = self.windows.lock().map_err(|_| ErrorCode::Internal)?;
+            let _ = registry.token_for(key, now);
+        }
+        let (raw_nodes, truncated) = uia::tree(key.0, max_nodes)?;
+        let mut registry = self.uia.lock().map_err(|_| ErrorCode::Internal)?;
+        registry.prune(now);
+        registry.nodes.clear();
+        let mut nodes = Vec::with_capacity(raw_nodes.len());
+        for mut raw in raw_nodes {
+            let token = loop {
+                let candidate = random_short_id("u");
+                if !registry.nodes.contains_key(&candidate) {
+                    break candidate;
+                }
+            };
+            raw.info.node_id = token.clone();
+            registry.nodes.insert(
+                token,
+                UiaEntry {
+                    target: UiaTarget {
+                        window_hwnd: key.0,
+                        window_pid: key.1,
+                        path: raw.path,
+                    },
+                    last_used: now,
+                },
+            );
+            nodes.push(raw.info);
+        }
+        Ok((nodes, truncated))
+    }
+
+    pub fn uia_act(
+        &self,
+        node_id: &str,
+        operation: UiaAction,
+        value: Option<&str>,
+    ) -> Result<(), ErrorCode> {
+        self.ensure_enabled()?;
+        if !is_valid_short_id(node_id, "u") {
+            return Err(ErrorCode::BadRequest);
+        }
+        validate_uia_act(operation, value).map_err(|_| ErrorCode::BadRequest)?;
+        let _guard = self.input_lock.lock().map_err(|_| ErrorCode::Internal)?;
+        let now = Instant::now();
+        let target = {
+            let mut registry = self.uia.lock().map_err(|_| ErrorCode::Internal)?;
+            registry.prune(now);
+            registry
+                .nodes
+                .get(node_id)
+                .map(|entry| entry.target.clone())
+                .ok_or(ErrorCode::UiaNodeNotFound)?
+        };
+        if desktop::window_geometry(target.window_hwnd, target.window_pid).is_none() {
+            return Err(ErrorCode::UiaNodeNotFound);
+        }
+        uia::perform_action(target.window_hwnd, &target.path, operation, value)?;
+        let mut registry = self.uia.lock().map_err(|_| ErrorCode::Internal)?;
+        if let Some(entry) = registry.nodes.get_mut(node_id) {
+            entry.last_used = now;
+        }
+        Ok(())
+    }
+
+    pub fn shell(
+        &self,
+        command: &str,
+        working_dir: Option<&str>,
+        timeout_ms: Option<u32>,
+    ) -> Result<ShellOutput, ErrorCode> {
+        self.ensure_enabled()?;
+        validate_shell_args(command, working_dir, timeout_ms).map_err(|_| ErrorCode::BadRequest)?;
+        let _guard = self.shell_lock.lock().map_err(|_| ErrorCode::Internal)?;
+        let timeout = timeout_ms.unwrap_or(DEFAULT_SHELL_TIMEOUT_MS);
+        crate::guest::shell::run_shell(command, working_dir, Some(timeout))
+    }
+
+    pub fn clipboard_get(&self) -> Result<(String, bool), ErrorCode> {
+        self.ensure_enabled()?;
+        let _guard = self.input_lock.lock().map_err(|_| ErrorCode::Internal)?;
+        let text = clipboard::get_text()?;
+        Ok((text.text, text.truncated))
+    }
+
+    pub fn clipboard_set(&self, text: &str) -> Result<u32, ErrorCode> {
+        self.ensure_enabled()?;
+        validate_clipboard_set(text).map_err(|_| ErrorCode::BadRequest)?;
+        let _guard = self.input_lock.lock().map_err(|_| ErrorCode::Internal)?;
+        clipboard::set_text(text)
+    }
 }

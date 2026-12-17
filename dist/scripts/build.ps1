@@ -32,10 +32,18 @@ function Test-MsvcLibraries {
 
 if (-not (Test-MsvcLibraries)) {
     $vsDevCmdCandidates = @()
+    if ($env:VMFERRY_VSDEVCMD) { $vsDevCmdCandidates += $env:VMFERRY_VSDEVCMD }
     $vsDevCmdCandidates += 'C:\BuildTools\Common7\Tools\VsDevCmd.bat'
     foreach ($base in @('C:\Program Files\Microsoft Visual Studio', 'C:\Program Files (x86)\Microsoft Visual Studio')) {
         if (Test-Path -LiteralPath $base -PathType Container) {
             $vsDevCmdCandidates += @(Get-ChildItem -LiteralPath $base -Filter 'VsDevCmd.bat' -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName)
+        }
+    }
+    $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+    if (Test-Path -LiteralPath $vswhere -PathType Leaf) {
+        $installPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath 2>$null
+        if ($installPath) {
+            $vsDevCmdCandidates += (Join-Path $installPath.Trim() 'Common7\Tools\VsDevCmd.bat')
         }
     }
     $vsDevCmd = $vsDevCmdCandidates | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } | Select-Object -First 1
@@ -51,11 +59,19 @@ if (-not (Test-MsvcLibraries)) {
     }
 }
 
-# 某些精简构建环境把 Windows SDK 库放在工作区目录中；仅在标准 LIB 缺少 kernel32.lib 时追加。
+# 某些精简构建环境没有注册标准 Windows SDK 库；仅在 LIB 缺少 kernel32.lib/ucrt.lib 时，
+# 依次使用环境变量 VMFERRY_WINDOWS_SDK_LIB_DIR 或标准 Windows Kits 安装目录（不写死本机路径）。
 if (-not (Test-MsvcLibraries)) {
     $sdkRoots = @()
     if ($env:VMFERRY_WINDOWS_SDK_LIB_DIR) { $sdkRoots += $env:VMFERRY_WINDOWS_SDK_LIB_DIR }
-    $sdkRoots += 'D:\codex\05-环境\YuYbUuRu-build\windows-sdk-x64\c'
+    $kitsLibRoots = @()
+    if (${env:ProgramFiles(x86)}) { $kitsLibRoots += (Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\Lib') }
+    if ($env:ProgramFiles) { $kitsLibRoots += (Join-Path $env:ProgramFiles 'Windows Kits\10\Lib') }
+    foreach ($kitsLibRoot in $kitsLibRoots) {
+        if (Test-Path -LiteralPath $kitsLibRoot -PathType Container) {
+            $sdkRoots += @(Get-ChildItem -LiteralPath $kitsLibRoot -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending | Select-Object -ExpandProperty FullName)
+        }
+    }
     foreach ($sdkRoot in $sdkRoots) {
         if (-not $sdkRoot) { continue }
         $um = Join-Path $sdkRoot 'um\x64'
