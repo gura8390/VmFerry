@@ -19,6 +19,7 @@ use crate::protocol::{
 use crate::sanitize::{is_valid_short_id, random_short_id};
 use crate::win::desktop::{self, CaptureImage, WindowGeometry};
 use crate::win::{clipboard, input, uia};
+use super::uia_worker;
 
 const CONTROL_FRAME_TTL: Duration = Duration::from_secs(crate::protocol::CONTROL_FRAME_TTL_SECS);
 const WINDOW_TOKEN_TTL: Duration = Duration::from_secs(crate::protocol::CONTROL_FRAME_TTL_SECS);
@@ -658,7 +659,7 @@ impl ControlEngine {
             let mut registry = self.windows.lock().map_err(|_| ErrorCode::Internal)?;
             let _ = registry.token_for(key, now);
         }
-        let (raw_nodes, truncated) = uia::tree(key.0, max_nodes)?;
+        let (raw_nodes, truncated) = uia_worker::tree(key.0, max_nodes)?;
         let mut registry = self.uia.lock().map_err(|_| ErrorCode::Internal)?;
         registry.prune(now);
         registry.nodes.clear();
@@ -713,7 +714,7 @@ impl ControlEngine {
         if desktop::window_geometry(target.window_hwnd, target.window_pid).is_none() {
             return Err(ErrorCode::UiaNodeNotFound);
         }
-        uia::perform_action(
+        uia_worker::perform_action(
             target.window_hwnd,
             &target.path,
             &target.identity,

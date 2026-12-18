@@ -32,6 +32,10 @@ fn fail(message: impl AsRef<str>) -> ! {
 
 fn main() {
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    // 内部 UIA 工作子进程模式：不读取配置、不监听端口，只执行一次 UIA 请求。
+    if args.iter().any(|arg| arg == "--uia-worker") {
+        std::process::exit(vmferry::guest::uia_worker::run_worker());
+    }
     let mut config_path: Option<PathBuf> = None;
     let mut check = false;
     let mut i = 0usize;

@@ -1,6 +1,6 @@
 # VmFerry — Windows 宿主机与虚拟机之间的单向安全摆渡与下载监控
 
-版本：`0.1.0-p3`（纯 Rust，Windows x64，静态 CRT，双单文件 EXE）
+版本：`0.1.0-p4`（纯 Rust，Windows x64，静态 CRT，双单文件 EXE）
 
 VmFerry 让宿主机上的 AI 通过标准 **MCP（stdio）** 直接管理 Windows 虚拟机里的下载任务并完整控制虚拟机：查看真实下载状态、提交下载链接、按需抓取下载器窗口画面并调用宿主机本地 OCR、把完工文件高速拉回宿主机并做完整性校验，按明确确认删除虚拟机原文件；还可以观察完整虚拟桌面（所有显示器）或任意可见窗口，在虚拟机内点击、输入、拖拽、滚动、发送快捷键、操作剪贴板、读取 UIA 控件树并执行语义动作、通过 PowerShell 执行命令，并直接启动程序。
 
@@ -125,7 +125,8 @@ vmferry-host.exe ── 主动出站 TCP + Noise XX 双向公钥认证 ──▶
   - `vmferry_vm_observe` 返回新的不透明 `frame_id`；`vmferry_vm_act` 的全部坐标均相对于该帧 PNG 左上角（物理像素）。窗口帧在动作前会把目标窗口切到前台并验证窗口位置/大小未变、前台未再切走；桌面帧不自动切前台。观察帧与窗口轨迹采用 30 分钟滑动过期（成功 `act` 续期）、最多 64 帧，实现跨请求的持久控制会话；每次请求仍是独立加密短连接，宿主机不保持监听端口。
   - 动作批次最多 24 步、累计等待与拖拽最多 30 秒、`type` 文本合计最多 4096 字节；`click.count` 1–3、滚轮刻度绝对值 1–20、拖拽 0–5000 ms、等待 0–10000 ms。仅允许已列出的动作类型，未知字段与未知类型被严格拒绝。
   - 批次执行中途失败会返回 `step_failed`，错误消息给出失败步骤序号与“此前 N 步已生效”，宿主机会话随即作废该 `frame_id`，避免在过时画面上继续盲操作。窗口位置/大小改变、最小化、画面帧过期返回 `frame_expired` / `window_unavailable` 等错误，需要重新 `observe`。
-  - **UIA**：`vmferry_vm_uia_tree` 用 ControlView 遍历控件树（最多 200 节点、默认 80、深度 12），只返回控件元数据，不返回窗口标题根节点；节点 ID `u-` 仅在下一次获取控件树前有效。每次语义动作前都会按树路径重新定位控件，并核对 UI Automation RuntimeId（如双方均可用）以及控件类型、名称、AutomationId；控件树插入/删除/重排导致路径指向其他控件时返回 `uia_node_not_found`，绝不会把动作施加到错误控件。控件不支持或动作失败返回 `uia_unsupported` / `uia_action_failed`。支持 `invoke`、`set_value`（Value/Range 模式，≤4096 字节）、`toggle`、`select`、`expand`、`collapse`、`focus`、`scroll_into_view`。
+- **UIA**：`vmferry_vm_uia_tree` 用 ControlView 遍历控件树（最多 200 节点、默认 80、深度 12），只返回控件元数据，不返回窗口标题根节点；节点 ID `u-` 仅在下一次获取控件树前有效。每次语义动作前都会按树路径重新定位控件，并核对 UI Automation RuntimeId（如双方均可用）以及控件类型、名称、AutomationId；控件树插入/删除/重排导致路径指向其他控件时返回 `uia_node_not_found`，绝不会把动作施加到错误控件。控件不支持或动作失败返回 `uia_unsupported` / `uia_action_failed`。支持 `invoke`、`set_value`（Value/Range 模式，≤4096 字节）、`toggle`、`select`、`expand`、`collapse`、`focus`、`scroll_into_view`。
+  - **UIA 隔离执行**：每次 UIA 读取/动作由 `vmferry-guest.exe --uia-worker` 独立子进程执行（stdin/stdout 单次 JSON 请求，20 秒超时，输出上限 16 MiB，禁止系统崩溃弹窗）。子进程崩溃、卡死或非法响应时主进程返回 `uia_unavailable`，guest 服务继续在线；Windows 10 实测中已修复 COM 释放顺序（先 `drop(IUIAutomation)` 再 `CoUninitialize`），RuntimeId 的 SAFEARRAY 也校验维度与 `VT_I4` 类型后才读取。
   - **Shell**：`vmferry_vm_shell` 用 `powershell.exe -NoProfile -NonInteractive -EncodedCommand` 执行，UTF-16LE 编码避免引号/代码页注入，命令最多 8192 字节，超时 100–120000 ms（默认 30000）。进程通过 `CreateProcessW(CREATE_SUSPENDED)` 挂起创建，先用显式继承句柄列表加入带 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` 的 Job Object，再恢复主线程，因此 PowerShell 及其子进程从第一条指令起就受 Job 约束；超时或结束时强杀整个进程树。Shell 连接读写超时在宿主与虚拟机两端都按该请求的 `timeout_ms + 10 秒` 动态放宽（不低于各自默认超时），默认 30 秒配置下运行 31 秒以上仍返回正常结果而不是通信超时。stdout/stderr 原始最多各收集 64 KiB，并清洗截断为最多 2000 字符/路返回；不经过命令字符串拼接的 `cmd /c`。
   - **剪贴板**：只操作虚拟机当前交互式会话的文本剪贴板（不涉及宿主机剪贴板）；写入上限 16384 字节（UTF-8，不允许 NUL，空字符串清空），读取清洗控制符/双向控制符并最多返回 4096 字符；剪贴板被占用时重试约 240 ms 后返回 `clipboard_busy`。
   - **多显示器**：`vmferry_vm_info` 返回所有显示器的物理矩形与主屏标记以及虚拟桌面边界；桌面观察抓取整个虚拟桌面并集（当前实现上限单边 16384 px、像素数上限沿用 `max_screenshot_pixels`），窗口观察可针对任意显示器上的窗口。完整多显示器物理布局在真实多屏环境下的验收属未执行项。
@@ -240,7 +241,7 @@ cargo test --locked -- --test-threads=1
 - `tests/mcp_e2e.rs` 以真实 `vmferry-host.exe mcp` 子进程 + 真实 `vmferry-guest.exe` 库服务跑通：`initialize` → `tools/list` → 提交下载 → 完工监控 → 拉取校验与 MOTW → 收件箱台账 → 显式确认删除虚拟机原文件 → 修改 OCR 设置并重启持久化 → 错误参数/错误方法/解析错误反馈 → stdin 关闭退出。
 - `tests/window_capture.rs` 需要交互式 Windows 桌面：启动真实 WinForms 可见窗口，验证 `PrintWindow` 抓取到非纯色 PNG、MCP image 内容块、OCR 调度与不可信标记；如果测试环境变量 `VMFERRY_OCR_PROGRAM` 指向真实 OCR 程序，还会用该真实 OCR 对截图识别并断言文本清理与临时文件清理。
 
-仓库提供 GitHub Actions 工作流模板 `ci/github-actions.yml`（`cargo check --locked --all-targets` + 不依赖交互桌面的 63 项测试）。由于向 `.github/workflows/` 提交需要带 `workflow` 权限的 GitHub 凭据，本仓库当前使用的 OAuth 凭据不具备该权限，因此以模板保留；使用具备 `workflow` scope 的凭据时，把它复制为 `.github/workflows/ci.yml` 即可启用。`window_capture` 与 `vm_control` 需要交互式桌面，仍由本地 `build.ps1`/Release QA 执行。
+仓库提供 GitHub Actions 工作流模板 `ci/github-actions.yml`（`cargo check --locked --all-targets` + 不依赖交互桌面的 64 项测试）。由于向 `.github/workflows/` 提交需要带 `workflow` 权限的 GitHub 凭据，本仓库当前使用的 OAuth 凭据不具备该权限，因此以模板保留；使用具备 `workflow` scope 的凭据时，把它复制为 `.github/workflows/ci.yml` 即可启用。`window_capture` 与 `vm_control` 需要交互式桌面，仍由本地 `build.ps1`/Release QA 执行。
 
 ---
 

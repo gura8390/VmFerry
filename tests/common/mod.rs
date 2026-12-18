@@ -142,6 +142,13 @@ pub struct RunningGuest {
 impl RunningGuest {
     pub fn start(cfg: GuestConfig) -> Self {
         let download_dir = PathBuf::from(&cfg.download_dir);
+        if std::env::var_os("VMFERRY_UIA_WORKER_EXE").is_none() {
+            // 集成测试里的 guest 服务运行在测试进程内，UIA 隔离工作进程必须显式指向 guest 可执行文件。
+            std::env::set_var(
+                "VMFERRY_UIA_WORKER_EXE",
+                env!("CARGO_BIN_EXE_vmferry-guest"),
+            );
+        }
         let server = GuestServer::bind(cfg).expect("绑定测试虚拟机端失败");
         let addr = server.local_addr();
         let shutdown = Arc::new(AtomicBool::new(false));

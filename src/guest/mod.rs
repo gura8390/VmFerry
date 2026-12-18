@@ -4,5 +4,6 @@ pub mod control;
 pub mod monitor;
 pub mod server;
 pub mod shell;
+pub mod uia_worker;
 
 pub use server::GuestServer;

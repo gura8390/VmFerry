@@ -2,6 +2,7 @@
 
 use std::ffi::c_void;
 
+use serde::{Deserialize, Serialize};
 use windows::core::BSTR;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{
@@ -17,8 +18,10 @@ use windows::Win32::UI::Accessibility::{
 };
 use windows_sys::Win32::System::Com::SAFEARRAY;
 use windows_sys::Win32::System::Ole::{
-    SafeArrayDestroy, SafeArrayGetElement, SafeArrayGetLBound, SafeArrayGetUBound,
+    SafeArrayDestroy, SafeArrayGetDim, SafeArrayGetElement, SafeArrayGetLBound, SafeArrayGetUBound,
+    SafeArrayGetVartype,
 };
+use windows_sys::Win32::System::Variant::VT_I4;
 
 use crate::protocol::{
     ErrorCode, UiaAction, UiaNodeInfo, UiaRect, MAX_UIA_NODES, MAX_UIA_VALUE_BYTES, UIA_MAX_DEPTH,
@@ -30,6 +33,7 @@ const MAX_CONTROL_TYPE_CHARS: usize = 64;
 const MAX_AUTOMATION_ID_CHARS: usize = 128;
 const MAX_VALUE_CHARS: usize = 512;
 
+#[derive(Debug, Serialize, Deserialize)]
 pub struct RawUiaNode {
     pub path: Vec<u32>,
     pub identity: UiaIdentity,
@@ -38,7 +42,7 @@ pub struct RawUiaNode {
 
 /// 控件在某一时刻的身份快照。路径只表示树中的位置；动作前必须核对身份，
 /// 防止控件树插入/删除/重排后把动作施加到另一个控件上。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UiaIdentity {
     pub control_type: String,
     pub name: String,
@@ -53,6 +57,16 @@ fn element_runtime_id(element: &IUIAutomationElement) -> Option<Vec<i32>> {
             return None;
         }
         let psa = psa as *const SAFEARRAY;
+        if SafeArrayGetDim(psa) != 1 {
+            SafeArrayDestroy(psa);
+            return None;
+        }
+        let mut variant_type = 0u16;
+        if SafeArrayGetVartype(psa, &mut variant_type) < 0 || variant_type != VT_I4 {
+            // 不按 i32 缓冲区读取未知类型的 SAFEARRAY，避免栈破坏/访问冲突。
+            SafeArrayDestroy(psa);
+            return None;
+        }
         let mut lower: i32 = 0;
         let mut upper: i32 = 0;
         let bounds_ok = SafeArrayGetLBound(psa, 1, &mut lower) >= 0
@@ -313,10 +327,17 @@ fn with_automation<T>(
 ) -> Result<T, ErrorCode> {
     unsafe {
         let init = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let automation: IUIAutomation =
-            CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
-                .map_err(|_| ErrorCode::UiaUnavailable)?;
+        let automation: IUIAutomation = match CoCreateInstance(
+            &CUIAutomation,
+            None,
+            CLSCTX_INPROC_SERVER,
+        ) {
+            Ok(automation) => automation,
+            Err(_) => return Err(ErrorCode::UiaUnavailable),
+        };
         let outcome = body(&automation);
+        // COM 规则：必须在 CoUninitialize 之前释放所有接口引用，否则 Windows 10 UIA 会访问已卸载的 DLL。
+        drop(automation);
         if init.is_ok() {
             CoUninitialize();
         }
