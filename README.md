@@ -17,7 +17,7 @@ VmFerry 让宿主机上的 AI 通过标准 **MCP（stdio）** 直接管理 Windo
 | `dist/vmferry-host.exe` | 宿主机端：CLI + 标准 MCP Server（stdio），**绝不监听任何网络端口**；MCP 含 20 个工具（10 个下载/抓取/配置工具 + 10 个虚拟机控制工具） |
 | `dist/vmferry-guest.exe` | 虚拟机端：只被动接受宿主机连接的下载监控、文件服务与可选的完整虚拟机控制执行器 |
 | `dist/scripts/host-firewall.ps1` | 宿主机 Windows 防火墙纵深防御脚本：封锁虚拟机主动入站，可安全移除 |
-| `dist/scripts/guest-autostart.ps1` | 虚拟机端低权限自启脚本：只写当前标准用户“启动”文件夹 `.lnk`，不写注册表 |
+| `dist/scripts/guest-autostart.ps1` | 虚拟机端自启脚本：写入当前用户 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 的 `VmFerryGuest` 值；支持 `-Remove` 与 `-WhatIf` |
 | `dist/scripts/build.ps1` | 测试、Release 构建、打包与 SHA-256 清单生成脚本 |
 | `dist/README.md`、`dist/docs/` | 中文使用文档与验收记录 |
 | `dist/SHA256SUMS.txt` | 全部交付文件的 SHA-256 |
@@ -297,25 +297,26 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\host-firewall.ps1 
 
 脚本只接受明确的 IP 或非零前缀 CIDR（拒绝 `Any`、`*`、主机名和 `0.0.0.0/0`）。虚拟机使用 IPv6 时，把 IPv6 网段一并加入 `-VmRemoteAddress`（可传数组）。
 
-### 6.4 虚拟机端低权限自启（在虚拟机标准用户中执行）
+### 6.4 虚拟机端注册表自启（当前 Windows 用户）
 
 ```powershell
-# 安装自启并立即校验配置；只创建当前用户 Startup 下的 .lnk
-powershell -NoProfile -ExecutionPolicy Bypass -File C:\Users\VmFerry\VmFerry\scripts\guest-autostart.ps1 `
-  -ConfigPath C:\Users\VmFerry\VmFerry\guest.toml `
-  -GuestExe C:\Users\VmFerry\VmFerry\vmferry-guest.exe
+# 安装自启并立即校验配置；写入 HKCU\Software\Microsoft\Windows\CurrentVersion\Run
+powershell -NoProfile -ExecutionPolicy Bypass -File C:\VmFerry\scripts\guest-autostart.ps1 `
+  -ConfigPath C:\VmFerry\guest.toml `
+  -GuestExe C:\VmFerry\vmferry-guest.exe
 
 # 先预览
-powershell -NoProfile -ExecutionPolicy Bypass -File C:\Users\VmFerry\VmFerry\scripts\guest-autostart.ps1 `
-  -ConfigPath C:\Users\VmFerry\VmFerry\guest.toml -WhatIf
+powershell -NoProfile -ExecutionPolicy Bypass -File C:\VmFerry\scripts\guest-autostart.ps1 `
+  -ConfigPath C:\VmFerry\guest.toml -WhatIf
 
 # 卸载自启
-powershell -NoProfile -ExecutionPolicy Bypass -File C:\Users\VmFerry\VmFerry\scripts\guest-autostart.ps1 -Remove
+powershell -NoProfile -ExecutionPolicy Bypass -File C:\VmFerry\scripts\guest-autostart.ps1 -Remove
 ```
 
-- 脚本拒绝管理员令牌下安装自启；不写 `HKCU/HKLM ...\Run`、不注册服务、不创建计划任务、不请求提权。
-- 快捷方式位于 `[Environment]::GetFolderPath('Startup')` 对应的真实启动文件夹，名为 `VmFerry 虚拟机端.lnk`，以最小化窗口启动 `vmferry-guest.exe --config "<绝对路径>"`。
-- 自启仅在 `VmFerry` 用户交互登录时运行；窗口抓取与桌面控制需要该用户有交互式桌面会话，因此不要改用无桌面的 Windows 服务运行。
+- 脚本写入 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 的字符串值 `VmFerryGuest`，数据为 `"<vmferry-guest.exe 绝对路径>" --config "<guest.toml 绝对路径>"`，写入后立即回读校验；不写 HKLM、不注册服务、不创建计划任务。
+- 该自启项仅在**当前 Windows 用户交互式登录**时由资源管理器启动；系统启动但无人登录时不会运行。窗口抓取与桌面控制需要交互式桌面会话，因此不要改用无桌面的服务运行。
+- 若当前以管理员令牌安装，HKCU 仍属于当前用户，但登录时通常以非提升普通令牌启动 guest；推荐用专用低权限标准用户安装和运行，控制仅在该用户会话内生效。
+- 安装或 `-Remove` 时会清理旧版脚本留下的启动文件夹快捷方式 `VmFerry 虚拟机端.lnk`，避免注册表与快捷方式重复启动；`-WhatIf` 只预览不写注册表。
 
 也可以在该用户登录后手动启动前台进程：
 

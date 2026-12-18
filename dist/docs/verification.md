@@ -61,7 +61,9 @@ cargo test --locked -- --test-threads=1
    - `control uia-tree w-uxb6qkd4 --max-nodes 30`：**成功返回 12 个真实控件节点**（滚动条/上一行/缩略图/向下翻页等，含 `set_value`/`invoke` 动作与边界）；
    - UIA 查询之后再次 `control shell`：guest 仍在线并正常返回 `still alive after fixed uia`；
    - 另有一次 `control launch` 在虚拟机内启动真实 `powershell.exe` 完成 guest 升级脚本，确认程序启动路径正常。
-5. 结论：真机中的 UIA 故障已闭环，最终 guest 在虚拟机上由修复后的隐藏进程提供服务。
+   - 真实应用测试：通过虚拟机内开始菜单快捷方式解析出 `BaiduNetdisk.exe` 路径 `C:\Users\哈老四\AppData\Roaming\baidu\BaiduNetdisk\BaiduNetdisk.exe`，经 `control launch` 启动成功（PID 3376）；前台窗口 `w-4tivk2ac`（1290×1032）切换到百度网盘窗口，`control uia-tree w-4tivk2ac --max-nodes 20` 返回 6 个节点（文档/窗格等，退出码 0），验证了真实第三方窗口的 UIA 与窗口激活路径。
+   - 注册表自启：`scripts\guest-autostart.ps1` 已改为写入当前用户 `HKCU:\Software\Microsoft\Windows\CurrentVersion\Run` 的 `VmFerryGuest` 字符串值；在虚拟机中执行脚本后回读为 `"C:\VmFerry\vmferry-guest.exe" --config "C:\VmFerry\guest.toml"`，写入前 `--check` 成功；`-Remove` 会删除该值并清理旧版启动文件夹快捷方式，`-WhatIf` 只预览。
+5. 结论：真机中的 UIA 故障已闭环，最终 guest 在虚拟机上由修复后的隐藏进程提供服务；注册表自启项已实际写入并回读确认。
 
 ## 3. Release 产物与静态链接
 
@@ -89,7 +91,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File D:\codex\VmFerry\scripts\bui
 ## 4. 回归基线与真实环境
 
 - p3 的自动化（66 项）与 Release 回归 QA（23 项）已覆盖：Shell 31 秒超时放宽、Job 子进程逃逸标记、UIA 结构变化身份拒绝、UIA worker 崩溃隔离、端口/剪贴板/程序启动、MCP 无 LISTENING、stdin 退出等；p4 在此基础上增加 COM 释放顺序修复与真实 VM 部署验证。
-- p2 的全量 Release QA（53 项）已覆盖下载监控/拉取/删除、OCR、CLI/MCP 全部控制工具、防火墙/自启动脚本的 `-WhatIf` 与非管理员拒绝。
+- p2 的全量 Release QA（53 项）已覆盖下载监控/拉取/删除、OCR、CLI/MCP 全部控制工具、防火墙脚本的 `-WhatIf` 与非管理员拒绝；当时自启动脚本使用旧版启动文件夹快捷方式（现已改为当前用户 HKCU Run，实际写入与回读见 2.1）。
 - 尚未执行的真实环境项：独立 VMware/Hyper-V 实网环境（本轮为 VMware NAT 至同一宿主机的实际 Windows 10 VM）、真实迅雷/百度网盘/夸克客户端下载完成判定、物理多显示器布局、管理员实际下发宿主机防火墙规则、启动快捷方式实际创建并重登、UAC 高完整性窗口/锁屏/安全桌面、GitHub Actions 远端实际运行（工作流模板位于 `ci/github-actions.yml`，当前凭据缺少 `workflow` scope，覆盖 64 项本地非桌面测试）。
 
 ## 5. 已知边界
