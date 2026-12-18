@@ -63,6 +63,7 @@ cargo test --locked -- --test-threads=1
    - 另有一次 `control launch` 在虚拟机内启动真实 `powershell.exe` 完成 guest 升级脚本，确认程序启动路径正常。
    - 真实应用测试：通过虚拟机内开始菜单快捷方式解析出 `BaiduNetdisk.exe` 路径 `C:\Users\哈老四\AppData\Roaming\baidu\BaiduNetdisk\BaiduNetdisk.exe`，经 `control launch` 启动成功（PID 3376）；前台窗口 `w-4tivk2ac`（1290×1032）切换到百度网盘窗口，`control uia-tree w-4tivk2ac --max-nodes 20` 返回 6 个节点（文档/窗格等，退出码 0），验证了真实第三方窗口的 UIA 与窗口激活路径。
    - 注册表自启：`scripts\guest-autostart.ps1` 已改为写入当前用户 `HKCU:\Software\Microsoft\Windows\CurrentVersion\Run` 的 `VmFerryGuest` 字符串值；在虚拟机中执行脚本后回读为 `"C:\VmFerry\vmferry-guest.exe" --config "C:\VmFerry\guest.toml"`，写入前 `--check` 成功；`-Remove` 会删除该值并清理旧版启动文件夹快捷方式，`-WhatIf` 只预览。
+   - **C 盘独立部署核验**：虚拟机 `C:\VmFerry` 下仅保留 `vmferry-guest.exe`（0.1.0-p4，1,364,480 字节）、`guest.toml`、`scripts\guest-autostart.ps1` 与运行日志；运行中的 `vmferry-guest.exe` 路径为 `C:\VmFerry\vmferry-guest.exe`。扫描 `C:\VmFerry` 全部文件未发现 `vmware-host` 或 `Shared Folders` 引用；`C:\VmFerry` 与 `guest.toml` 对 Users 可读/执行，`C:\VmFerryDownloads` 对 Users 可修改。UIA worker 使用同一 `C:\VmFerry\vmferry-guest.exe`，注册表 Run 值也只指向 C 盘路径；因此关闭 VMware 共享文件夹不影响运行、UIA 或下次登录自启。
 5. 结论：真机中的 UIA 故障已闭环，最终 guest 在虚拟机上由修复后的隐藏进程提供服务；注册表自启项已实际写入并回读确认。
 
 ## 3. Release 产物与静态链接

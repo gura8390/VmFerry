@@ -317,6 +317,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File C:\VmFerry\scripts\guest-aut
 - 该自启项仅在**当前 Windows 用户交互式登录**时由资源管理器启动；系统启动但无人登录时不会运行。窗口抓取与桌面控制需要交互式桌面会话，因此不要改用无桌面的服务运行。
 - 若当前以管理员令牌安装，HKCU 仍属于当前用户，但登录时通常以非提升普通令牌启动 guest；推荐用专用低权限标准用户安装和运行，控制仅在该用户会话内生效。
 - 安装或 `-Remove` 时会清理旧版脚本留下的启动文件夹快捷方式 `VmFerry 虚拟机端.lnk`，避免注册表与快捷方式重复启动；`-WhatIf` 只预览不写注册表。
+- 全部运行文件（`vmferry-guest.exe`、`guest.toml`、`scripts\guest-autostart.ps1`）和下载目录均在虚拟机本机 `C:\VmFerry`、`C:\VmFerryDownloads`；运行、UIA worker 与注册表自启都不引用 VMware 共享文件夹。共享目录只用于首次传输部署包，部署完成后可以关闭 VMware 共享文件夹。
 
 也可以在该用户登录后手动启动前台进程：
 
