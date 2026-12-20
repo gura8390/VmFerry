@@ -738,3 +738,5 @@ VmFerry/
 ## 12. 验收记录
 
 本次最终构建、测试、静态链接检查、实测内存占用与 SHA-256 见 [`docs/verification.md`](docs/verification.md)。交付状态以该记录与最终回复为准。
+
+- 2026-12-20 大文件拉取实测：9,518,097,831 字节文件端到端 **43.52 MiB/s**，数据流阶段约 **50.5 MiB/s**（VMware NAT，guest SHA-256 预校验约 29 秒）；详见 [`docs/verification.md`](docs/verification.md) 2.2。
