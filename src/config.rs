@@ -55,6 +55,10 @@ fn default_ocr_timeout() -> u64 {
     DEFAULT_OCR_TIMEOUT_SECS
 }
 
+fn default_ocr_output_format() -> String {
+    "text".to_string()
+}
+
 fn default_connect_timeout() -> u64 {
     DEFAULT_MAX_CONNECT_TIMEOUT_MS
 }
@@ -88,6 +92,15 @@ pub struct OcrConfig {
     pub args: Vec<String>,
     #[serde(default = "default_ocr_timeout")]
     pub timeout_secs: u64,
+    /// OCR 启用且执行识别时，默认省略 MCP 响应中的 Base64 PNG（纯文本 + 强制 OCR 工作流省图 Token）。
+    #[serde(default)]
+    pub omit_image: bool,
+    /// 调 observe / capture 未显式传 ocr 参数时，是否自动执行本地 OCR。
+    #[serde(default)]
+    pub auto_on_observe: bool,
+    /// OCR 输出格式："text"（纯文本）或 "boxes"（调用 --json 并解析文字框中心点击坐标 @(x,y)）。
+    #[serde(default = "default_ocr_output_format")]
+    pub output_format: String,
 }
 
 impl Default for OcrConfig {
@@ -98,6 +111,9 @@ impl Default for OcrConfig {
             language: default_ocr_language(),
             args: default_ocr_args(),
             timeout_secs: default_ocr_timeout(),
+            omit_image: false,
+            auto_on_observe: false,
+            output_format: default_ocr_output_format(),
         }
     }
 }
@@ -115,6 +131,9 @@ impl OcrConfig {
         }
         if self.timeout_secs == 0 || self.timeout_secs > 300 {
             return Err(AppError::config("ocr.timeout_secs 必须在 1 到 300 之间"));
+        }
+        if !matches!(self.output_format.as_str(), "text" | "boxes") {
+            return Err(AppError::config("ocr.output_format 只允许 \"text\" 或 \"boxes\""));
         }
         if self.args.len() > 32 {
             return Err(AppError::config("ocr.args 最多 32 项"));
@@ -893,6 +912,7 @@ mod tests {
             language: "v6_tiny".into(),
             args: vec!["--path".into(), "{image}".into(), "--output".into(), "{output}".into()],
             timeout_secs: 30,
+            ..OcrConfig::default()
         };
         ocr.validate(false).unwrap();
         ocr.args = vec!["{image}".into(), "{unknown}".into(), "{output}".into()];

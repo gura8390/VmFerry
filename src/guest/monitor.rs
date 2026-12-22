@@ -465,12 +465,12 @@ impl MonitorTracker {
                 (DownloadState::Verifying, TaskReason::ProcessMonitoringUnconfigured)
             } else if track.completed {
                 (DownloadState::Complete, TaskReason::Settled)
-            } else if quiet < self.settle_secs {
-                (DownloadState::Downloading, TaskReason::RecentlyChanged)
             } else if downloader_writing {
                 (DownloadState::Verifying, TaskReason::DownloaderWriting)
             } else if io_unknown > 0 {
                 (DownloadState::Verifying, TaskReason::DownloaderIoUnknown)
+            } else if quiet < self.settle_secs {
+                (DownloadState::Downloading, TaskReason::RecentlyChanged)
             } else {
                 track.completed = true;
                 (DownloadState::Complete, TaskReason::Settled)
@@ -497,7 +497,7 @@ impl MonitorTracker {
                 reason,
             };
             paths_by_id.insert(track.remote_id.clone(), task.rel_path.clone());
-            snapshot_tasks.push(remote_task);
+            snapshot_tasks.push((task.modified_nanos, remote_task));
         }
 
         if !scan.truncated {
@@ -512,14 +512,27 @@ impl MonitorTracker {
         }
 
         let total_tasks = snapshot_tasks.len().min(u32::MAX as usize) as u32;
-        snapshot_tasks.sort_by(|a, b| {
+        snapshot_tasks.sort_by(|(mod_a, a), (mod_b, b)| {
             let rank = |s: DownloadState| match s {
                 DownloadState::Downloading => 0u8,
                 DownloadState::Verifying => 1,
                 DownloadState::Complete => 2,
             };
-            (rank(a.state), &a.remote_id).cmp(&(rank(b.state), &b.remote_id))
+            (
+                rank(a.state),
+                a.quiet_secs,
+                std::cmp::Reverse(*mod_a),
+                &a.remote_id,
+            )
+                .cmp(&(
+                    rank(b.state),
+                    b.quiet_secs,
+                    std::cmp::Reverse(*mod_b),
+                    &b.remote_id,
+                ))
         });
+        let mut snapshot_tasks: Vec<RemoteTask> =
+            snapshot_tasks.into_iter().map(|(_, t)| t).collect();
         let truncated = scan.truncated || snapshot_tasks.len() > self.max_list_entries;
         if snapshot_tasks.len() > self.max_list_entries {
             snapshot_tasks.truncate(self.max_list_entries);

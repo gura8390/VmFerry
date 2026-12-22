@@ -4,6 +4,7 @@ pub mod config;
 pub mod crypto;
 pub mod error;
 pub mod guest;
+pub mod gui;
 pub mod host;
 pub mod protocol;
 pub mod sanitize;

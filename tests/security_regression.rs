@@ -813,8 +813,11 @@ fn guest_control_capabilities_and_window_list_are_strictly_validated() {
 
     let duplicate = ControlWindowInfo {
         window_id: "w-aaaaaaaa".into(),
+        x: 0,
+        y: 0,
         width: 640,
         height: 480,
+        pid: 1234,
         minimized: false,
         foreground: false,
     };
@@ -1091,6 +1094,7 @@ fn guest_uia_shell_and_clipboard_responses_are_strictly_validated() {
                     actions: vec!["evil_action".into()],
                 }],
                 truncated: false,
+                window_origin: None,
             },
         );
         let _ = s.recv_frame();

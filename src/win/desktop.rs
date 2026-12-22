@@ -20,12 +20,11 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, DrawIconEx, EnumWindows, GetCursorInfo, GetCursorPos, GetForegroundWindow,
-    GetSystemMetrics, GetWindowRect, GetWindowTextLengthW, GetWindowThreadProcessId, IsIconic,
-    IsWindowVisible,
-    SetForegroundWindow, SetWindowPos, ShowWindow, SwitchToThisWindow, CURSOR_SHOWING, CURSORINFO,
-    DI_NORMAL, HWND_TOP, MONITORINFOF_PRIMARY, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN,
-    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
+    GetIconInfo, GetSystemMetrics, GetWindowRect, GetWindowTextLengthW, GetWindowThreadProcessId,
+    IsIconic, IsWindowVisible, SetForegroundWindow, SetWindowPos, ShowWindow, SwitchToThisWindow,
+    CURSORINFO, CURSOR_SHOWING, DI_NORMAL, HWND_TOP, ICONINFO, MONITORINFOF_PRIMARY, SM_CXSCREEN,
+    SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
 };
 
 use crate::protocol::ErrorCode;
@@ -147,6 +146,8 @@ pub struct CaptureImage {
 pub struct RawControlWindow {
     pub hwnd: usize,
     pub pid: u32,
+    pub x: i32,
+    pub y: i32,
     pub width: u32,
     pub height: u32,
     pub minimized: bool,
@@ -264,10 +265,25 @@ where
                 if let Some(info) = cursor_info() {
                     if (info.flags & CURSOR_SHOWING) != 0 && !info.hCursor.is_null() {
                         unsafe {
+                            let mut icon_info: ICONINFO = std::mem::zeroed();
+                            let (draw_x, draw_y) = if GetIconInfo(info.hCursor, &mut icon_info) != 0 {
+                                if !icon_info.hbmMask.is_null() {
+                                    DeleteObject(icon_info.hbmMask);
+                                }
+                                if !icon_info.hbmColor.is_null() {
+                                    DeleteObject(icon_info.hbmColor);
+                                }
+                                (
+                                    cx.saturating_sub(icon_info.xHotspot as i32),
+                                    cy.saturating_sub(icon_info.yHotspot as i32),
+                                )
+                            } else {
+                                (cx, cy)
+                            };
                             DrawIconEx(
                                 hdc_mem,
-                                cx,
-                                cy,
+                                draw_x,
+                                draw_y,
                                 info.hCursor,
                                 0,
                                 0,
@@ -639,6 +655,8 @@ unsafe extern "system" fn enum_all_cb(hwnd: HWND, lparam: LPARAM) -> i32 {
     ctx.out.push(RawControlWindow {
         hwnd: hwnd as usize,
         pid,
+        x: rect.left,
+        y: rect.top,
         width: width as u32,
         height: height as u32,
         minimized: IsIconic(hwnd) != 0,

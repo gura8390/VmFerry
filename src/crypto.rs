@@ -168,7 +168,7 @@ pub fn host_handshake(
     let transport = hs
         .into_transport_mode()
         .map_err(|_| TransportError::Noise("无法进入传输模式"))?;
-    Ok(SecureStream { stream, transport })
+    Ok(SecureStream::new(stream, transport))
 }
 
 /// 虚拟机（响应方）完成 XX 握手；在核对宿主机静态公钥之前不进入传输模式。
@@ -193,19 +193,29 @@ pub fn guest_handshake(
     let transport = hs
         .into_transport_mode()
         .map_err(|_| TransportError::Noise("无法进入传输模式"))?;
-    Ok(SecureStream {
-        stream,
-        transport,
-    })
+    Ok(SecureStream::new(stream, transport))
 }
 
 /// 已完成 Noise XX 双向认证的加密字节流。
 pub struct SecureStream {
     stream: TcpStream,
     transport: TransportState,
+    send_buf: Vec<u8>,
+    recv_cipher: Vec<u8>,
+    recv_plain: Vec<u8>,
 }
 
 impl SecureStream {
+    fn new(stream: TcpStream, transport: TransportState) -> Self {
+        Self {
+            stream,
+            transport,
+            send_buf: Vec::new(),
+            recv_cipher: Vec::new(),
+            recv_plain: Vec::new(),
+        }
+    }
+
     pub fn set_timeouts(&self, read: Option<std::time::Duration>, write: Option<std::time::Duration>) -> io::Result<()> {
         self.stream.set_read_timeout(read)?;
         self.stream.set_write_timeout(write)?;
@@ -221,18 +231,21 @@ impl SecureStream {
     ) -> Result<(), TransportError> {
         let plaintext = encode_frame_plaintext(kind, request_id, seq, payload)
             .map_err(TransportError::Frame)?;
-        let mut ciphertext = vec![0u8; plaintext.len() + 16];
+        let needed = 2 + plaintext.len() + 16;
+        if self.send_buf.len() < needed {
+            self.send_buf.resize(needed, 0);
+        }
         let n = self
             .transport
-            .write_message(&plaintext, &mut ciphertext)
+            .write_message(&plaintext, &mut self.send_buf[2..needed])
             .map_err(|_| TransportError::Crypto("加密帧失败"))?;
         if n == 0 || n > MAX_NOISE_MESSAGE {
             return Err(TransportError::Frame("加密帧长度超过上限"));
         }
-        let mut wire = Vec::with_capacity(2 + n);
-        wire.extend_from_slice(&(n as u16).to_be_bytes());
-        wire.extend_from_slice(&ciphertext[..n]);
-        self.stream.write_all(&wire)?;
+        let len_bytes = (n as u16).to_be_bytes();
+        self.send_buf[0] = len_bytes[0];
+        self.send_buf[1] = len_bytes[1];
+        self.stream.write_all(&self.send_buf[..2 + n])?;
         Ok(())
     }
 
@@ -245,15 +258,15 @@ impl SecureStream {
         if !(minimum..=MAX_NOISE_MESSAGE).contains(&cipher_len) {
             return Err(TransportError::Frame("加密帧长度超出允许范围"));
         }
-        let mut ciphertext = vec![0u8; cipher_len];
-        self.stream.read_exact(&mut ciphertext)?;
-        let mut plaintext = vec![0u8; cipher_len - 16];
+        self.recv_cipher.resize(cipher_len, 0);
+        self.stream.read_exact(&mut self.recv_cipher[..cipher_len])?;
+        let plain_cap = cipher_len - 16;
+        self.recv_plain.resize(plain_cap, 0);
         let used = self
             .transport
-            .read_message(&ciphertext, &mut plaintext)
+            .read_message(&self.recv_cipher[..cipher_len], &mut self.recv_plain[..plain_cap])
             .map_err(|_| TransportError::Crypto("帧认证解密失败"))?;
-        plaintext.truncate(used);
-        decode_frame_plaintext(&plaintext).map_err(TransportError::Frame)
+        decode_frame_plaintext(&self.recv_plain[..used]).map_err(TransportError::Frame)
     }
 }
 

@@ -339,7 +339,9 @@ fn find_fixture_window(mcp: &mut McpClient) -> String {
         let listed = mcp.tool("vmferry_vm_windows_list", json!({}));
         let windows = listed.value["windows"].as_array().unwrap();
         if let Some(w) = windows.iter().find(|w| {
-            w["width"] == 641 && w["height"] == 397 && w["minimized"] == false
+            w["width"] == 641
+                && w["height"] == 397
+                && !w["minimized"].as_bool().unwrap_or(false)
         }) {
             return w["window_id"].as_str().unwrap().to_string();
         }
@@ -412,6 +414,7 @@ fn vm_control_full_desktop_flow_without_allowlist() {
             "{language}".into(),
         ],
         timeout_secs: 20,
+        ..OcrConfig::default()
     };
     let host_path = dir.join("host.toml");
     save_host_toml(&host_path, &host_cfg);

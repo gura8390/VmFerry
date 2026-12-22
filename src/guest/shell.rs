@@ -125,9 +125,6 @@ fn push_quoted_arg(command_line: &mut Vec<u16>, arg: &str) {
                 backslashes = 0;
             }
             _ => {
-                for _ in 0..backslashes {
-                    command_line.push(b'\\' as u16);
-                }
                 backslashes = 0;
                 let mut units = [0u16; 2];
                 for unit in ch.encode_utf16(&mut units).iter() {
@@ -303,37 +300,75 @@ fn spawn_suspended_in_job(
     Ok((process, stdout_read.into_file(), stderr_read.into_file()))
 }
 
+const SHELL_HEAD_BYTES: usize = 16 * 1024;
+const SHELL_TAIL_BYTES: usize = MAX_SHELL_STREAM_BYTES - SHELL_HEAD_BYTES;
+const SHELL_HEAD_CHARS: usize = 600;
+const SHELL_TAIL_CHARS: usize = 1350;
+
 fn spawn_reader<R: Read + Send + 'static>(mut reader: R) -> JoinHandle<(Vec<u8>, bool)> {
     std::thread::spawn(move || {
-        let mut stored: Vec<u8> = Vec::new();
+        let mut head: Vec<u8> = Vec::new();
+        let mut tail: std::collections::VecDeque<u8> = std::collections::VecDeque::new();
         let mut truncated = false;
         let mut buf = [0u8; 4096];
         loop {
             match reader.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
-                    if stored.len() < MAX_SHELL_STREAM_BYTES {
-                        let take = (MAX_SHELL_STREAM_BYTES - stored.len()).min(n);
-                        stored.extend_from_slice(&buf[..take]);
-                        if take < n {
+                    let mut slice = &buf[..n];
+                    if head.len() < SHELL_HEAD_BYTES {
+                        let take = (SHELL_HEAD_BYTES - head.len()).min(slice.len());
+                        head.extend_from_slice(&slice[..take]);
+                        slice = &slice[take..];
+                    }
+                    if !slice.is_empty() {
+                        if slice.len() >= SHELL_TAIL_BYTES {
+                            tail.clear();
+                            tail.extend(&slice[slice.len() - SHELL_TAIL_BYTES..]);
                             truncated = true;
+                        } else {
+                            let overflow = (tail.len() + slice.len()).saturating_sub(SHELL_TAIL_BYTES);
+                            if overflow > 0 {
+                                tail.drain(..overflow);
+                                truncated = true;
+                            }
+                            tail.extend(slice);
                         }
-                    } else {
-                        truncated = true;
                     }
                 }
                 Err(_) => break,
             }
         }
+        let mut stored = head;
+        if truncated && !tail.is_empty() {
+            stored.extend_from_slice(b"\n...[output truncated]...\n");
+        }
+        let (a, b) = tail.as_slices();
+        stored.extend_from_slice(a);
+        stored.extend_from_slice(b);
         (stored, truncated)
     })
 }
 
 fn clean_stream(bytes: &[u8], raw_truncated: bool) -> (String, bool) {
     let raw = String::from_utf8_lossy(bytes);
-    let chars = raw.chars().count();
-    let clean = sanitize_untrusted_text(&raw, MAX_SHELL_OUTPUT_CHARS);
-    (clean, raw_truncated || chars > MAX_SHELL_OUTPUT_CHARS)
+    let clean_full = sanitize_untrusted_text(&raw, usize::MAX);
+    let total_chars = clean_full.chars().count();
+    if total_chars <= MAX_SHELL_OUTPUT_CHARS {
+        return (clean_full, raw_truncated);
+    }
+    let head: String = clean_full.chars().take(SHELL_HEAD_CHARS).collect();
+    let omitted = total_chars.saturating_sub(SHELL_HEAD_CHARS + SHELL_TAIL_CHARS);
+    let marker = format!("\n...[已省略 {omitted} 字符]...\n");
+    let tail_budget = MAX_SHELL_OUTPUT_CHARS
+        .saturating_sub(SHELL_HEAD_CHARS)
+        .saturating_sub(marker.chars().count());
+    let tail: String = clean_full
+        .chars()
+        .skip(total_chars.saturating_sub(tail_budget))
+        .collect();
+    let merged = format!("{head}{marker}{tail}");
+    (merged, true)
 }
 
 fn collect_reader(handle: JoinHandle<(Vec<u8>, bool)>) -> (Vec<u8>, bool) {

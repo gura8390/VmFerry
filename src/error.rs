@@ -8,6 +8,7 @@ use crate::protocol::ErrorCode;
 pub struct AppError {
     pub code: &'static str,
     pub message: String,
+    pub details: Option<serde_json::Value>,
 }
 
 impl AppError {
@@ -15,7 +16,13 @@ impl AppError {
         Self {
             code,
             message: message.into(),
+            details: None,
         }
+    }
+
+    pub fn with_details(mut self, details: serde_json::Value) -> Self {
+        self.details = Some(details);
+        self
     }
 
     pub fn invalid(message: impl Into<String>) -> Self {
@@ -36,10 +43,51 @@ impl AppError {
         Self::new(guest_error_code(code), code.zh())
     }
 
+    pub fn retryable(&self) -> bool {
+        matches!(
+            self.code,
+            "timeout"
+                | "connection_failed"
+                | "clipboard_busy"
+                | "file_changed"
+                | "not_complete"
+                | "frame_expired"
+                | "foreground_changed"
+                | "window_not_found"
+                | "uia_node_not_found"
+                | "step_failed"
+                | "unknown_id"
+        )
+    }
+
+    pub fn suggested_next_tool(&self) -> Option<&'static str> {
+        match self.code {
+            "frame_expired" | "foreground_changed" | "out_of_bounds" | "step_failed" => {
+                Some("vmferry_vm_observe")
+            }
+            "window_not_found" | "window_unavailable" => Some("vmferry_vm_windows_list"),
+            "uia_node_not_found" => Some("vmferry_vm_uia_tree"),
+            "not_complete" | "not_found" | "file_changed" => Some("vmferry_downloads_list"),
+            "control_disabled" => Some("vmferry_vm_info"),
+            "ocr_disabled" => Some("vmferry_config_update"),
+            _ => None,
+        }
+    }
+
     pub fn to_json(&self) -> serde_json::Value {
+        let mut err = serde_json::Map::new();
+        err.insert("code".into(), serde_json::json!(self.code));
+        err.insert("message".into(), serde_json::json!(self.message));
+        err.insert("retryable".into(), serde_json::json!(self.retryable()));
+        if let Some(next) = self.suggested_next_tool() {
+            err.insert("suggested_next_tool".into(), serde_json::json!(next));
+        }
+        if let Some(details) = &self.details {
+            err.insert("details".into(), details.clone());
+        }
         serde_json::json!({
             "ok": false,
-            "error": { "code": self.code, "message": self.message }
+            "error": serde_json::Value::Object(err)
         })
     }
 

@@ -12,7 +12,7 @@ use crate::error::AppError;
 use crate::protocol::{now_unix_ms, FileEnd};
 use crate::sanitize::{
     constant_time_eq, file_category, is_sha256_hex, is_valid_short_id, random_hex, random_short_id,
-    sanitize_filename, FileCategory,
+    sanitize_filename, split_extension, FileCategory,
 };
 use crate::win::motw::{has_valid_motw, publish_no_replace, write_and_verify_motw};
 
@@ -133,14 +133,14 @@ fn candidate_name(base: &str, attempt: usize) -> String {
         return base.to_string();
     }
     let suffix = format!(" ({attempt})");
-    let (stem, ext) = match base.rfind('.') {
-        Some(pos) if pos > 0 => (&base[..pos], &base[pos..]),
-        _ => (base, ""),
+    let (stem, ext_str) = match split_extension(base) {
+        (stem, Some(ext)) => (stem, format!(".{ext}")),
+        (stem, None) => (stem, String::new()),
     };
     // `sanitize_filename` 会为规避保留设备名预留 1 个字符；冲突后缀也留出这一格，
     // 保证生成的名字再次经过清洗函数时保持原样。
     let budget = HOST_MAX_FILENAME_CHARS
-        .saturating_sub(1 + suffix.chars().count() + ext.chars().count())
+        .saturating_sub(1 + suffix.chars().count() + ext_str.chars().count())
         .max(1);
     let mut short_stem: String = stem.chars().take(budget).collect();
     while short_stem.ends_with([' ', '.']) {
@@ -149,7 +149,7 @@ fn candidate_name(base: &str, attempt: usize) -> String {
     if short_stem.is_empty() {
         short_stem.push_str("download");
     }
-    format!("{short_stem}{suffix}{ext}")
+    format!("{short_stem}{suffix}{ext_str}")
 }
 
 #[derive(Debug, Clone)]

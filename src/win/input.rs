@@ -163,7 +163,14 @@ pub fn send_scroll(
         move_cursor_abs(x, y)?;
         sleep_ms(18);
     }
-    let data = (delta.saturating_mul(120)) as u32;
+    // 协议约定：正数向上/向左，负数向下/向右。
+    // Windows MOUSEEVENTF_HWHEEL 正值向右、负值向左，因此横向滚动需取反。
+    let effective_delta = if horizontal {
+        delta.saturating_neg()
+    } else {
+        delta
+    };
+    let data = (effective_delta.saturating_mul(120)) as u32;
     let flag = if horizontal {
         MOUSEEVENTF_HWHEEL
     } else {
@@ -300,7 +307,7 @@ fn modifier_key(name: &str) -> Option<KeySpec> {
             extended: false,
             modifier: true,
         },
-        "win" | "windows" | "meta" => KeySpec {
+        "win" | "windows" | "meta" | "cmd" | "super" => KeySpec {
             vk: 0x5B,
             extended: true,
             modifier: true,
@@ -330,7 +337,7 @@ fn parse_key(name: &str) -> Option<KeySpec> {
             extended: false,
             modifier: false,
         },
-        "space" => KeySpec {
+        "space" | "spacebar" => KeySpec {
             vk: 0x20,
             extended: false,
             modifier: false,
@@ -390,57 +397,57 @@ fn parse_key(name: &str) -> Option<KeySpec> {
             extended: true,
             modifier: false,
         },
-        "plus" | "equals" => KeySpec {
+        "plus" | "equals" | "+" | "=" => KeySpec {
             vk: 0xBB,
             extended: false,
             modifier: false,
         },
-        "minus" => KeySpec {
+        "minus" | "-" => KeySpec {
             vk: 0xBD,
             extended: false,
             modifier: false,
         },
-        "comma" => KeySpec {
+        "comma" | "," => KeySpec {
             vk: 0xBC,
             extended: false,
             modifier: false,
         },
-        "period" => KeySpec {
+        "period" | "." => KeySpec {
             vk: 0xBE,
             extended: false,
             modifier: false,
         },
-        "slash" => KeySpec {
+        "slash" | "/" => KeySpec {
             vk: 0xBF,
             extended: false,
             modifier: false,
         },
-        "backslash" => KeySpec {
+        "backslash" | "\\" => KeySpec {
             vk: 0xDC,
             extended: false,
             modifier: false,
         },
-        "semicolon" => KeySpec {
+        "semicolon" | ";" => KeySpec {
             vk: 0xBA,
             extended: false,
             modifier: false,
         },
-        "quote" => KeySpec {
+        "quote" | "'" => KeySpec {
             vk: 0xDE,
             extended: false,
             modifier: false,
         },
-        "leftbracket" => KeySpec {
+        "leftbracket" | "[" => KeySpec {
             vk: 0xDB,
             extended: false,
             modifier: false,
         },
-        "rightbracket" => KeySpec {
+        "rightbracket" | "]" => KeySpec {
             vk: 0xDD,
             extended: false,
             modifier: false,
         },
-        "backtick" => KeySpec {
+        "backtick" | "`" => KeySpec {
             vk: 0xC0,
             extended: false,
             modifier: false,

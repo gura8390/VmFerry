@@ -283,42 +283,41 @@ fn describe(element: &IUIAutomationElement, depth: u32, path: Vec<u32>) -> RawUi
     }
 }
 
-fn visit_children(
+fn visit_bfs(
     walker: &IUIAutomationTreeWalker,
-    parent: &IUIAutomationElement,
-    depth: u32,
-    path: &mut Vec<u32>,
+    root: &IUIAutomationElement,
     max_nodes: usize,
     out: &mut Vec<RawUiaNode>,
     truncated: &mut bool,
 ) {
-    let mut child = match unsafe { walker.GetFirstChildElement(parent) } {
-        Ok(child) => child,
-        Err(_) => return,
-    };
-    let mut index: u32 = 0;
-    loop {
-        if out.len() >= max_nodes {
-            *truncated = true;
-            return;
-        }
-        path.push(index);
-        out.push(describe(&child, depth, path.clone()));
-        if (depth as usize) + 1 < UIA_MAX_DEPTH {
-            visit_children(walker, &child, depth + 1, path, max_nodes, out, truncated);
+    let mut queue: std::collections::VecDeque<(IUIAutomationElement, u32, Vec<u32>)> =
+        std::collections::VecDeque::new();
+    queue.push_back((root.clone(), 0, Vec::new()));
+    while let Some((parent, depth, parent_path)) = queue.pop_front() {
+        let mut child = match unsafe { walker.GetFirstChildElement(&parent) } {
+            Ok(child) => child,
+            Err(_) => continue,
+        };
+        let mut index: u32 = 0;
+        loop {
             if out.len() >= max_nodes {
-                path.pop();
+                *truncated = true;
                 return;
             }
-        } else if unsafe { walker.GetFirstChildElement(&child) }.is_ok() {
-            *truncated = true;
+            let mut path = parent_path.clone();
+            path.push(index);
+            out.push(describe(&child, depth, path.clone()));
+            if (depth as usize) + 1 < UIA_MAX_DEPTH {
+                queue.push_back((child.clone(), depth + 1, path));
+            } else if unsafe { walker.GetFirstChildElement(&child) }.is_ok() {
+                *truncated = true;
+            }
+            index = index.saturating_add(1);
+            child = match unsafe { walker.GetNextSiblingElement(&child) } {
+                Ok(next) => next,
+                Err(_) => break,
+            };
         }
-        path.pop();
-        index = index.saturating_add(1);
-        child = match unsafe { walker.GetNextSiblingElement(&child) } {
-            Ok(next) => next,
-            Err(_) => break,
-        };
     }
 }
 
@@ -362,16 +361,7 @@ pub fn tree(
             .map_err(|_| ErrorCode::UiaUnavailable)?;
         let mut out = Vec::new();
         let mut truncated = false;
-        let mut path = Vec::new();
-        visit_children(
-            &walker,
-            &root,
-            0,
-            &mut path,
-            max_nodes,
-            &mut out,
-            &mut truncated,
-        );
+        visit_bfs(&walker, &root, max_nodes, &mut out, &mut truncated);
         Ok((out, truncated))
     })
 }
@@ -451,6 +441,9 @@ pub fn perform_action(
                         .trim()
                         .parse()
                         .map_err(|_| ErrorCode::UiaActionFailed)?;
+                    if !number.is_finite() {
+                        return Err(ErrorCode::BadRequest);
+                    }
                     pattern
                         .SetValue(number)
                         .map_err(|_| ErrorCode::UiaActionFailed)

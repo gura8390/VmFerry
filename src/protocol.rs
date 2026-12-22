@@ -65,6 +65,31 @@ pub fn shell_wire_timeout_ms(timeout_ms: Option<u32>) -> u32 {
         .saturating_add(SHELL_IO_GRACE_MS)
 }
 
+/// 动作批次在宿主机与虚拟机两端必须保持的最小连接读写超时。
+pub fn act_wire_timeout_ms(steps: &[ControlStep]) -> u32 {
+    let mut total_ms: u64 = 0;
+    for step in steps {
+        match step {
+            ControlStep::Wait { ms } => total_ms = total_ms.saturating_add(*ms),
+            ControlStep::Drag { duration_ms, .. } => total_ms = total_ms.saturating_add(*duration_ms),
+            _ => total_ms = total_ms.saturating_add(200),
+        }
+    }
+    total_ms
+        .saturating_add(15_000)
+        .min(u64::from(u32::MAX)) as u32
+}
+
+/// 下载阻塞等待请求的最小连接读写超时。
+pub const MAX_WAIT_DOWNLOADS_SECS: u64 = 60;
+pub fn wait_downloads_wire_timeout_ms(timeout_secs: u64) -> u32 {
+    timeout_secs
+        .min(MAX_WAIT_DOWNLOADS_SECS)
+        .saturating_mul(1000)
+        .saturating_add(15_000)
+        .min(u64::from(u32::MAX)) as u32
+}
+
 /// 由虚拟机端回传、宿主机按固定中文解释的结构化错误码。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -482,6 +507,11 @@ pub enum ControlAction {
 pub enum GuestRequest {
     Ping {},
     List {},
+    WaitDownloads {
+        timeout_secs: u64,
+        #[serde(default)]
+        target_file_id: Option<String>,
+    },
     Submit {
         url: String,
         #[serde(default)]
@@ -538,6 +568,8 @@ pub enum GuestResponse {
     ControlUiaTree {
         nodes: Vec<UiaNodeInfo>,
         truncated: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        window_origin: Option<[i32; 2]>,
     },
     ControlUiaAct {
         operation: UiaAction,
@@ -745,8 +777,14 @@ pub fn validate_clipboard_set(text: &str) -> Result<(), &'static str> {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ControlWindowInfo {
     pub window_id: String,
+    #[serde(default)]
+    pub x: i32,
+    #[serde(default)]
+    pub y: i32,
     pub width: u32,
     pub height: u32,
+    #[serde(default)]
+    pub pid: u32,
     pub minimized: bool,
     pub foreground: bool,
 }
