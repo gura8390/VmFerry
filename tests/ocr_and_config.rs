@@ -43,6 +43,7 @@ fn ocr_runs_configured_program_sanitizes_text_and_cleans_temp_files() {
             "{language}".into(),
         ],
         timeout_secs: 20,
+        ..OcrConfig::default()
     };
     cfg.validate(true).unwrap();
     let png = b"\x89PNG\r\n\x1a\nFAKE-IMAGE";
@@ -77,6 +78,7 @@ fn ocr_failure_cleans_temp_files_and_disabled_is_rejected() {
             "{language}".into(),
         ],
         timeout_secs: 20,
+        ..OcrConfig::default()
     };
     let err = run_ocr(&cfg, &state, b"\x89PNG\r\n\x1a\nFAKE").unwrap_err();
     assert_eq!(err.code, "ocr_failed");

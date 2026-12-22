@@ -113,6 +113,7 @@ fn mcp_stdio_full_workflow_and_persistence() {
             "{language}".into(),
         ],
         timeout_secs: 20,
+        ..OcrConfig::default()
     };
     let host_path = dir.join("host.toml");
     save_host_toml(&host_path, &host_cfg);
@@ -139,9 +140,10 @@ fn mcp_stdio_full_workflow_and_persistence() {
     let tools = mcp.request("tools/list", json!({}));
     let tools = tools["result"]["tools"].as_array().unwrap();
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names.len(), 20);
+    assert_eq!(names.len(), 12, "control.enabled=false 时应动态裁剪 9 个控制工具");
     for required in [
         "vmferry_downloads_list",
+        "vmferry_downloads_wait",
         "vmferry_download_submit",
         "vmferry_download_pull",
         "vmferry_remote_delete",
@@ -150,18 +152,10 @@ fn mcp_stdio_full_workflow_and_persistence() {
         "vmferry_config_get",
         "vmferry_config_update",
         "vmferry_vm_info",
-        "vmferry_vm_windows_list",
-        "vmferry_vm_observe",
-        "vmferry_vm_act",
-        "vmferry_vm_launch",
-        "vmferry_vm_uia_tree",
-        "vmferry_vm_uia_act",
-        "vmferry_vm_shell",
-        "vmferry_vm_clipboard_get",
-        "vmferry_vm_clipboard_set",
     ] {
         assert!(names.contains(&required), "MCP 缺少工具 {required}");
     }
+    assert!(!names.contains(&"vmferry_vm_act"));
 
     let resources = mcp.request("resources/list", json!({}));
     assert_eq!(resources["result"]["resources"].as_array().unwrap().len(), 2);

@@ -271,6 +271,32 @@ impl HostClient {
         }
     }
 
+    pub fn wait_downloads(
+        &self,
+        timeout_secs: u64,
+        target_file_id: Option<&str>,
+    ) -> Result<MonitorSnapshot, AppError> {
+        if let Some(id) = target_file_id {
+            if !is_valid_short_id(id, "f") {
+                return Err(AppError::invalid("target_file_id 不是有效的虚拟机文件短 ID"));
+            }
+        }
+        let capped = timeout_secs.clamp(1, crate::protocol::MAX_WAIT_DOWNLOADS_SECS);
+        let (mut stream, req_id) = self.open_request(&GuestRequest::WaitDownloads {
+            timeout_secs: capped,
+            target_file_id: target_file_id.map(|s| s.to_string()),
+        })?;
+        let min_ms = u64::from(crate::protocol::wait_downloads_wire_timeout_ms(capped));
+        let io = Duration::from_millis(self.cfg.io_timeout_ms.max(min_ms));
+        stream
+            .set_timeouts(Some(io), Some(io))
+            .map_err(|e| AppError::io("设置下载等待通信超时", &e))?;
+        match self.read_control(&mut stream, req_id)? {
+            GuestResponse::List { snapshot } => self.sanitize_snapshot(snapshot),
+            _ => Err(protocol_error("下载等待响应类型不匹配")),
+        }
+    }
+
     pub fn submit(
         &self,
         url: &str,
@@ -468,18 +494,17 @@ impl HostClient {
         &self,
         action: ControlAction,
     ) -> Result<(SecureStream, u32), AppError> {
-        let shell_timeout = match &action {
-            ControlAction::Shell { timeout_ms, .. } => {
-                Some(shell_wire_timeout_ms(*timeout_ms))
-            }
+        let extra_timeout = match &action {
+            ControlAction::Shell { timeout_ms, .. } => Some(shell_wire_timeout_ms(*timeout_ms)),
+            ControlAction::Act { steps, .. } => Some(crate::protocol::act_wire_timeout_ms(steps)),
             _ => None,
         };
         let (stream, req_id) = self.open_request(&GuestRequest::Control { action })?;
-        if let Some(ms) = shell_timeout {
+        if let Some(ms) = extra_timeout {
             let io = Duration::from_millis(self.cfg.io_timeout_ms.max(u64::from(ms)));
             stream
                 .set_timeouts(Some(io), Some(io))
-                .map_err(|e| AppError::io("设置 Shell 通信超时", &e))?;
+                .map_err(|e| AppError::io("设置控制通信超时", &e))?;
         }
         Ok((stream, req_id))
     }
@@ -680,7 +705,7 @@ impl HostClient {
         &self,
         remote_window_id: &str,
         max_nodes: u32,
-    ) -> Result<(Vec<UiaNodeInfo>, bool), AppError> {
+    ) -> Result<(Vec<UiaNodeInfo>, bool, Option<[i32; 2]>), AppError> {
         if !is_valid_short_id(remote_window_id, "w") {
             return Err(AppError::invalid("window_id 不是有效的虚拟机窗口短 ID"));
         }
@@ -691,8 +716,12 @@ impl HostClient {
             window_id: remote_window_id.to_string(),
             max_nodes: Some(max_nodes),
         })?;
-        let (nodes, truncated) = match self.read_control(&mut stream, req_id)? {
-            GuestResponse::ControlUiaTree { nodes, truncated } => (nodes, truncated),
+        let (nodes, truncated, window_origin) = match self.read_control(&mut stream, req_id)? {
+            GuestResponse::ControlUiaTree {
+                nodes,
+                truncated,
+                window_origin,
+            } => (nodes, truncated, window_origin),
             _ => return Err(protocol_error("UIA 控件树响应类型不匹配")),
         };
         if nodes.len() > max_nodes as usize {
@@ -738,7 +767,7 @@ impl HostClient {
                 }
             }
         }
-        Ok((nodes, truncated))
+        Ok((nodes, truncated, window_origin))
     }
 
     pub fn control_uia_act(

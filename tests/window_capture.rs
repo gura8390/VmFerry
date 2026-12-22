@@ -120,6 +120,7 @@ fn visible_downloader_window_capture_and_mcp_ocr_flow() {
             "{language}".into(),
         ],
         timeout_secs: 20,
+        ..OcrConfig::default()
     };
     let host_path = dir.join("host.toml");
     save_host_toml(&host_path, &host_cfg);

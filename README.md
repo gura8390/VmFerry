@@ -1,6 +1,6 @@
 # VmFerry — Windows 宿主机与虚拟机之间的单向安全摆渡与下载监控
 
-版本：`0.1.0-p4`（纯 Rust，Windows x64，静态 CRT，双单文件 EXE）
+版本：`0.1.0-p5`（纯 Rust，Windows x64，静态 CRT，三单文件 EXE：宿主机 CLI/MCP + 虚拟机服务 + 桌面 GUI）
 
 VmFerry 让宿主机上的 AI 通过标准 **MCP（stdio）** 直接管理 Windows 虚拟机里的下载任务并完整控制虚拟机：查看真实下载状态、提交下载链接、按需抓取下载器窗口画面并调用宿主机本地 OCR、把完工文件高速拉回宿主机并做完整性校验，按明确确认删除虚拟机原文件；还可以观察完整虚拟桌面（所有显示器）或任意可见窗口，在虚拟机内点击、输入、拖拽、滚动、发送快捷键、操作剪贴板、读取 UIA 控件树并执行语义动作、通过 PowerShell 执行命令，并直接启动程序。
 
@@ -14,8 +14,9 @@ VmFerry 让宿主机上的 AI 通过标准 **MCP（stdio）** 直接管理 Windo
 
 | 产物 | 说明 |
 | --- | --- |
-| `dist/vmferry-host.exe` | 宿主机端：CLI + 标准 MCP Server（stdio），**绝不监听任何网络端口**；MCP 含 20 个工具（10 个下载/抓取/配置工具 + 10 个虚拟机控制工具） |
-| `dist/vmferry-guest.exe` | 虚拟机端：只被动接受宿主机连接的下载监控、文件服务与可选的完整虚拟机控制执行器 |
+| `vmferry-host.exe` | 宿主机端：CLI + 标准 MCP Server（stdio），**绝不监听任何网络端口**；MCP 含 21 个工具（按 `control.enabled` 动态裁剪为 12 或 21 个，新增 `vmferry_downloads_wait`、强制 OCR 零图与 `@(x,y)` 坐标框、UIA 紧凑缩进树与过滤、`observe_after`、`wait_window_ms`） |
+| `vmferry-guest.exe` | 虚拟机端：只被动接受宿主机连接的下载监控、文件服务与可选的完整虚拟机控制执行器 |
+| `vmferry-gui.exe` | 宿主机桌面图形界面（**虚拟机摆渡车**，Rust + egui/eframe + OpenGL glow）：提供概览连接、下载监控与一键摆渡、宿主机收件箱浏览/定位、虚拟机实时画面预览/OCR/操控、原生系统托盘、Windows 启动文件夹 `.lnk` 自启动，以及本机 Streamable HTTP MCP（默认 `http://127.0.0.1:47821/mcp`） |
 | `dist/scripts/host-firewall.ps1` | 宿主机 Windows 防火墙纵深防御脚本：封锁虚拟机主动入站，可安全移除 |
 | `dist/scripts/guest-autostart.ps1` | 虚拟机端自启脚本：写入当前用户 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 的 `VmFerryGuest` 值；支持 `-Remove` 与 `-WhatIf` |
 | `dist/scripts/build.ps1` | 测试、Release 构建、打包与 SHA-256 清单生成脚本 |

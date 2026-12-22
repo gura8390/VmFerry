@@ -209,15 +209,32 @@ fn handle_connection(state: &GuestState, stream: TcpStream) {
             return;
         }
     };
-    // Shell 超时默认 30 秒、最长 120 秒，可能超过通用连接读写超时；
-    // 收到 Shell 请求后按该请求的真实超时 + 清理余量放宽本连接，再开始执行。
-    if let GuestRequest::Control {
-        action: ControlAction::Shell { timeout_ms, .. },
-    } = &request
-    {
-        let io =
-            Duration::from_millis(u64::from(shell_wire_timeout_ms(*timeout_ms))).max(IO_TIMEOUT);
-        let _ = secure.set_timeouts(Some(io), Some(io));
+    // Shell / Act / WaitDownloads 超时可能超过通用连接读写超时，按请求动态放宽。
+    match &request {
+        GuestRequest::Control {
+            action: ControlAction::Shell { timeout_ms, .. },
+        } => {
+            let io = Duration::from_millis(u64::from(shell_wire_timeout_ms(*timeout_ms)))
+                .max(IO_TIMEOUT);
+            let _ = secure.set_timeouts(Some(io), Some(io));
+        }
+        GuestRequest::Control {
+            action: ControlAction::Act { steps, .. },
+        } => {
+            let io = Duration::from_millis(u64::from(
+                crate::protocol::act_wire_timeout_ms(steps),
+            ))
+            .max(IO_TIMEOUT);
+            let _ = secure.set_timeouts(Some(io), Some(io));
+        }
+        GuestRequest::WaitDownloads { timeout_secs, .. } => {
+            let io = Duration::from_millis(u64::from(
+                crate::protocol::wait_downloads_wire_timeout_ms(*timeout_secs),
+            ))
+            .max(IO_TIMEOUT);
+            let _ = secure.set_timeouts(Some(io), Some(io));
+        }
+        _ => {}
     }
     let result = dispatch(state, &mut secure, req_id, request);
     if let Err(code) = result {
@@ -240,6 +257,10 @@ fn dispatch(
             send_control(secure, req_id, &response)
         }
         GuestRequest::List {} => handle_list(state, secure, req_id),
+        GuestRequest::WaitDownloads {
+            timeout_secs,
+            target_file_id,
+        } => handle_wait_downloads(state, secure, req_id, timeout_secs, target_file_id.as_deref()),
         GuestRequest::Submit { url, downloader } => {
             handle_submit(state, secure, req_id, &url, downloader.as_deref())
         }
@@ -298,12 +319,25 @@ fn handle_control(
             window_id,
             max_nodes,
         } => {
-            let (nodes, truncated) = state.control.uia_tree(&window_id, max_nodes)?;
-            send_control(
-                secure,
-                req_id,
-                &GuestResponse::ControlUiaTree { nodes, truncated },
-            )
+            let (mut nodes, mut truncated, window_origin) =
+                state.control.uia_tree(&window_id, max_nodes)?;
+            loop {
+                let response = GuestResponse::ControlUiaTree {
+                    nodes: nodes.clone(),
+                    truncated,
+                    window_origin: Some(window_origin),
+                };
+                let bytes = serde_json::to_vec(&response).map_err(|_| ErrorCode::Internal)?;
+                if bytes.len() <= MAX_CONTROL_PLAINTEXT {
+                    return send_raw_control(secure, req_id, &bytes);
+                }
+                if nodes.is_empty() {
+                    return Err(ErrorCode::TooLarge);
+                }
+                let new_len = nodes.len() / 2;
+                nodes.truncate(new_len);
+                truncated = true;
+            }
         }
         ControlAction::UiaAct {
             node_id,
@@ -387,7 +421,14 @@ fn handle_list(
         let mut monitor = state.monitor.lock().map_err(|_| ErrorCode::Internal)?;
         monitor.compute(None)
     };
-    let mut snapshot = computed.snapshot;
+    send_snapshot_truncated(secure, req_id, computed.snapshot)
+}
+
+fn send_snapshot_truncated(
+    secure: &mut SecureStream,
+    req_id: u32,
+    mut snapshot: crate::protocol::MonitorSnapshot,
+) -> Result<(), ErrorCode> {
     loop {
         let response = GuestResponse::List {
             snapshot: snapshot.clone(),
@@ -403,6 +444,78 @@ fn handle_list(
         snapshot.tasks.truncate(new_len);
         snapshot.truncated = true;
     }
+}
+
+fn handle_wait_downloads(
+    state: &GuestState,
+    secure: &mut SecureStream,
+    req_id: u32,
+    timeout_secs: u64,
+    target_file_id: Option<&str>,
+) -> Result<(), ErrorCode> {
+    if let Some(id) = target_file_id {
+        if !is_valid_short_id(id, "f") {
+            return Err(ErrorCode::BadRequest);
+        }
+    }
+    let capped_secs = timeout_secs.clamp(1, crate::protocol::MAX_WAIT_DOWNLOADS_SECS);
+    let deadline = std::time::Instant::now() + Duration::from_secs(capped_secs);
+    let initial = {
+        let mut monitor = state.monitor.lock().map_err(|_| ErrorCode::Internal)?;
+        monitor.compute(None).snapshot
+    };
+    // 环境硬阻断或目标已完工/已卡住时立即返回，不白等。
+    let env_blocked =
+        !initial.watcher_active || initial.scan_truncated || !initial.process_monitoring_configured;
+    if env_blocked {
+        return send_snapshot_truncated(secure, req_id, initial);
+    }
+    if let Some(target) = target_file_id {
+        if let Some(t) = initial.tasks.iter().find(|t| t.remote_id == target) {
+            if t.state == crate::protocol::DownloadState::Complete || t.stalled {
+                return send_snapshot_truncated(secure, req_id, initial);
+            }
+        } else {
+            return send_snapshot_truncated(secure, req_id, initial);
+        }
+    }
+    let baseline: Vec<(String, crate::protocol::DownloadState, bool)> = initial
+        .tasks
+        .iter()
+        .map(|t| (t.remote_id.clone(), t.state, t.stalled))
+        .collect();
+
+    let mut latest = initial;
+    while std::time::Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        std::thread::sleep(remaining.min(Duration::from_millis(500)));
+        latest = {
+            let mut monitor = state.monitor.lock().map_err(|_| ErrorCode::Internal)?;
+            monitor.compute(None).snapshot
+        };
+        if !latest.watcher_active || latest.scan_truncated || !latest.process_monitoring_configured {
+            break;
+        }
+        if let Some(target) = target_file_id {
+            match latest.tasks.iter().find(|t| t.remote_id == target) {
+                Some(t) if t.state == crate::protocol::DownloadState::Complete || t.stalled => {
+                    break;
+                }
+                None => break,
+                _ => {}
+            }
+        } else {
+            let current: Vec<(String, crate::protocol::DownloadState, bool)> = latest
+                .tasks
+                .iter()
+                .map(|t| (t.remote_id.clone(), t.state, t.stalled))
+                .collect();
+            if current != baseline {
+                break;
+            }
+        }
+    }
+    send_snapshot_truncated(secure, req_id, latest)
 }
 
 fn handle_submit(

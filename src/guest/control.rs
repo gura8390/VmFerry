@@ -303,8 +303,11 @@ impl ControlEngine {
             let token = registry.token_for((window.hwnd, window.pid), now);
             windows.push(ControlWindowInfo {
                 window_id: token,
+                x: window.x,
+                y: window.y,
                 width: window.width,
                 height: window.height,
+                pid: window.pid,
                 minimized: window.minimized,
                 foreground: window.foreground,
             });
@@ -636,7 +639,7 @@ impl ControlEngine {
         &self,
         window_id: &str,
         max_nodes: Option<u32>,
-    ) -> Result<(Vec<UiaNodeInfo>, bool), ErrorCode> {
+    ) -> Result<(Vec<UiaNodeInfo>, bool, [i32; 2]), ErrorCode> {
         self.ensure_enabled()?;
         if !is_valid_short_id(window_id, "w") {
             return Err(ErrorCode::BadRequest);
@@ -652,9 +655,10 @@ impl ControlEngine {
             let registry = self.windows.lock().map_err(|_| ErrorCode::Internal)?;
             registry.resolve(window_id).ok_or(ErrorCode::WindowNotFound)?
         };
-        if desktop::window_geometry(key.0, key.1).is_none() {
+        let Some(geom) = desktop::window_geometry(key.0, key.1) else {
             return Err(ErrorCode::WindowNotFound);
-        }
+        };
+        let window_origin = [geom.x, geom.y];
         {
             let mut registry = self.windows.lock().map_err(|_| ErrorCode::Internal)?;
             let _ = registry.token_for(key, now);
@@ -686,7 +690,7 @@ impl ControlEngine {
             );
             nodes.push(raw.info);
         }
-        Ok((nodes, truncated))
+        Ok((nodes, truncated, window_origin))
     }
 
     pub fn uia_act(

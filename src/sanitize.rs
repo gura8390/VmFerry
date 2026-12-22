@@ -37,25 +37,27 @@ fn safe_punctuation(c: char) -> bool {
 }
 
 fn reserved_device_name(segment: &str) -> bool {
-    let upper = segment.trim().to_ascii_uppercase();
+    let trimmed = segment.trim();
+    let upper = trimmed.to_ascii_uppercase();
     if matches!(
         upper.as_str(),
         "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" | "CLOCK$"
     ) {
         return true;
     }
-    let bytes = upper.as_bytes();
-    if bytes.len() == 4
-        && (bytes.starts_with(b"COM") || bytes.starts_with(b"LPT"))
-        && bytes[3].is_ascii_digit()
-        && bytes[3] != b'0'
-    {
-        return true;
+    let mut chars = upper.chars();
+    let prefix: String = chars.by_ref().take(3).collect();
+    if matches!(prefix.as_str(), "COM" | "LPT") {
+        if let (Some(digit), None) = (chars.next(), chars.next()) {
+            if matches!(digit, '1'..='9' | '¹' | '²' | '³') {
+                return true;
+            }
+        }
     }
     false
 }
 
-fn split_extension(s: &str) -> (&str, Option<&str>) {
+pub(crate) fn split_extension(s: &str) -> (&str, Option<&str>) {
     if let Some(pos) = s.rfind('.') {
         if pos > 0 {
             let ext = &s[pos + 1..];

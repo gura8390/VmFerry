@@ -56,6 +56,10 @@ impl ActivityLog {
             guard.events.insert(key, now);
             if guard.events.len() > MAX_EVENT_KEYS {
                 guard.events.retain(|_, t| now.duration_since(*t) < EVENT_KEY_TTL);
+                if guard.events.len() > MAX_EVENT_KEYS {
+                    guard.events.clear();
+                    guard.overflow_at = Some(now);
+                }
             }
         }
     }
