@@ -1,11 +1,11 @@
 # VmFerry `0.1.0-p5` 改进与交付验收记录
 
 - **版本号**：`0.1.0-p5`
-- **隔离分支**：`feat/ai-usability-and-gui`（未改动 `main` 分支，未覆盖正在使用的 `dist/` 产物）
+- **视觉规范**：澄明原生工具风（`D:\codex\_specs\egui-clear-ui.md`）
 - **Release 产物位置**：
-  - `target/release/vmferry-host.exe`（2.03 MB，纯 stdio MCP，无监听端口）
-  - `target/release/vmferry-guest.exe`（1.42 MB）
-  - `target/release/vmferry-gui.exe`（6.24 MB，中文产品名「虚拟机摆渡车」，Rust + egui/eframe + OpenGL glow）
+  - `dist/vmferry-host.exe`（纯 stdio MCP，无监听端口）
+  - `dist/vmferry-guest.exe`（同步部署至 `D:\VmFerryDeploy\vmferry-guest.exe`）
+  - `dist/vmferry-gui.exe`（中文产品名「虚拟机摆渡车」，Rust + egui/eframe + OpenGL glow，内嵌 `PerMonitorV2` 清单与多分辨率图标）
 
 ---
 
@@ -45,18 +45,20 @@
 
 ---
 
-## 2. 桌面图形界面「虚拟机摆渡车」（`vmferry-gui.exe`）
+## 2. 桌面图形界面「虚拟机摆渡车」（`vmferry-gui.exe` · 澄明原生工具风）
 
-- **统一中文名称与嵌入图标**：窗口标题、托盘提示、关于页与开机自启快捷方式统一为 `虚拟机摆渡车`，`build.rs` 内嵌多分辨率 `assets/vmferry.ico`（16/32/48/256px）。
-- **五大人类可用功能页**：
-  1. **概览与连接**：选择/加载 `host.toml`、新建密钥与配置向导、一键测试虚拟机连接与延迟、实例配置摘要。
-  2. **下载监控**：提交下载链接、状态筛选（全部/进行中/已完工/未拉取）、定时自动刷新、一键后台流式拉取（校验 + MOTW）、带二次确认弹窗的删除虚拟机原文件。
-  3. **宿主机收件箱**：展示清洗后的可读文件名、大小、分类、MOTW 校验徽章、搜索过滤、一键在资源管理器定位文件与复制路径。
-  4. **虚拟机预览**：选择桌面或任意窗口抓取实时画面（支持直接点击预览图向虚拟机发点击）、一键本地 OCR 识别与复制、快捷输入文本 / PowerShell / 虚拟机剪贴板 / UIA 控件树。
-  5. **设置与关于**：浅色/深色主题切换、关闭到托盘、Windows 启动文件夹自启快捷方式（`%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\虚拟机摆渡车.lnk`，不写注册表）、`host.toml` 全项编辑保存与本机 MCP 接入配置一键复制。
-- **本机 Streamable HTTP MCP 接入说明**：
-  - 仅绑定 `127.0.0.1`（默认端口 `47821`，支持 `--mcp-port` 与 `--no-mcp`），端点 `POST http://127.0.0.1:47821/mcp`、`GET http://127.0.0.1:47821/health`。
-  - 暴露 4 个桌面控制工具（`vmferry_gui_status`、`vmferry_gui_window`、`vmferry_gui_settings`、`vmferry_gui_exit`）及全部已加载会话的 VmFerry 核心工具，修改设置/拉取文件与 UI 实时同步。
+- **视觉规范落地（`egui-clear-ui.md`）**：
+  - 语义化色板驱动浅色 / 深色 / 跟随 Windows 系统三态切换（联动 DWM 深色标题栏 `DwmSetWindowAttribute`），内置 4 组品牌强调色（澄明蓝 / 青瓷绿 / 暮山紫 / 琥珀金）与双密度（标准 / 紧凑），全局零阴影 + 1px 细边框分层。
+  - `1:9` 可拖动左侧导航分栏（`< 148pt` 自动收缩为居中简称并保留悬停提示，含 3px 品牌强调色平滑跟滑指示条）；右上角固定「设置」「关于」居中模态弹窗（0.88 → 1.0 缓出缩放 + 淡入 160ms，尊重系统「减少动画」）；窗口本体唯一关闭键 + 无底部低信息状态栏。
+  - 全部交互控件完整实现 Default / Hover / Pressed / Disabled / Keyboard Focused 五态闭环且禁拖选，所有非交互展示文本默认可选复制。
+- **Windows 桌面工程健壮性修复**：
+  - **隐藏窗口事件循环（`src/gui/event_loop.rs`）**：自定义 `WindowsEventLoop` 包装 `winit::event_loop::EventLoop`，解决窗口隐藏到托盘后 Win32 不派发 `WM_PAINT` 导致托盘「退出」与恢复无响应的问题，且静止时零轮询 CPU 占用。
+  - **Windows 11 置顶原生托盘（`src/gui/tray.rs`）**：采用 `WS_EX_TOOLWINDOW | WS_EX_TOPMOST` + `NOTIFYICON_VERSION_4` + `SetWindowPos(HWND_TOPMOST)` + `TrackPopupMenuEx(TPM_RETURNCMD | TPM_NONOTIFY)` + `WM_NULL`（KB135788）与 `TaskbarCreated` 自动重建。
+  - **单实例排他与防卡死（`src/gui/app.rs`）**：命名 Win32 `CreateMutexW("Local\\VmFerryGuiSingleInstance")` 杜绝多托盘图标，重复启动自动唤回已有窗口；UI 线程对 `session` 全程采用非阻塞 `try_lock()`，彻底消除后台网络请求导致的窗口卡死。
+- **核心功能与本机 MCP**：
+  - 覆盖「概览与连接」「下载监控」「收件箱」「虚拟机预览」四大主页面与「设置」「关于」「确认删除」「配置向导」四大居中模态弹窗。
+  - 开机自启动严格通过 Windows 启动文件夹快捷方式（`%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\虚拟机摆渡车.lnk`）实现，不写注册表。
+  - 本机 Streamable HTTP MCP 仅绑定 `127.0.0.1`（默认端口 `47821`，`POST /mcp`、`GET /health`），暴露 4 个桌面控制工具与全部已加载会话的 VmFerry 核心工具。
 
 ```json
 {
@@ -81,5 +83,4 @@
 | `tests/security_regression.rs` | **23/23 通过** | 含 `host_execution_path_has_no_listening_socket_code` 单向阀静态断言 |
 | `tests/window_capture.rs` | **1/1 通过** | 实调本机 `D:\codex\01-桌面工具\OCR\dist\OCR\OCR.exe` 成功识别窗口文字 |
 | `tests/ai_usability_and_gui_mcp.rs` | **2/2 通过** | 验证 12/21 动态工具裁剪、`vmferry_downloads_wait`、`already_pulled`、错误恢复及 GUI HTTP MCP 全流程 |
-| Release `vmferry-gui.exe` 实机生命周期 QA | **通过** | 隔离配置启动，HTTP MCP 实测 `initialize`、`tools/list`（25 工具）、`vmferry_downloads_wait`、`vmferry_download_pull`（MOTW+SHA-256）、`switch_tab`、`theme` 持久化、`hide`（窗口不可见）、`show`（窗口恢复可见）及 `vmferry_gui_exit`（进程干净退出） |
-| 交互式桌面视觉截图 & `tests/vm_control.rs` | **待解锁桌面复核** | 执行期间宿主机处于锁屏状态，GDI `CopyFromScreen`/`SetForegroundWindow` 与 `Shell_NotifyIconW` 受 Windows 安全桌面限制；解锁桌面后直接运行 `target/release/vmferry-gui.exe` 即可直观验收界面与托盘图标 |
+| Release `vmferry-gui.exe` 真实桌面验收 | **通过** | 在真实交互桌面实测启动 `vmferry-gui.exe`：`tray_registered=true`、`GetProcessDpiAwareness=2`（PerMonitorV2）、浅色/深色主题（含 DWM 深色标题栏联动）截图核验零截断零重叠、隐藏到托盘后重复启动单实例排他（进程数严格为 1）、隐藏态退出（进程残留为 0） |

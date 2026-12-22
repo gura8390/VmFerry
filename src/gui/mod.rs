@@ -1,12 +1,16 @@
 //! VmFerry 桌面图形界面（虚拟机摆渡车）：
-//! 基于 Rust + egui (eframe/glow)，提供人类可用的下载监控、一键摆渡、收件箱浏览、
-//! 虚拟机实时画面预览/OCR/操控、原生托盘、启动文件夹自启及本机 Streamable HTTP MCP。
+//! 基于 Rust + egui (eframe/glow) 与澄明原生工具风（Clear UI），
+//! 提供人类可用的下载监控、一键摆渡、收件箱浏览、虚拟机实时画面预览/OCR/操控、
+//! Windows 11 置顶原生托盘、单实例排他、启动文件夹自启及本机 Streamable HTTP MCP。
 
 pub mod app;
+pub mod event_loop;
 pub mod mcp_http;
 pub mod settings;
 pub mod startup;
+pub mod theme;
 pub mod tray;
+pub mod widgets;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -42,9 +46,29 @@ impl GuiTab {
         match self {
             Self::Overview => "概览与连接",
             Self::Downloads => "下载监控",
-            Self::Inbox => "宿主机收件箱",
+            Self::Inbox => "收件箱",
             Self::VmPreview => "虚拟机预览",
-            Self::Settings => "设置与关于",
+            Self::Settings => "设置",
+        }
+    }
+
+    pub fn short_title(self) -> &'static str {
+        match self {
+            Self::Overview => "概览",
+            Self::Downloads => "下载",
+            Self::Inbox => "收件",
+            Self::VmPreview => "虚机",
+            Self::Settings => "设置",
+        }
+    }
+
+    pub fn nav_index(self) -> usize {
+        match self {
+            Self::Overview => 0,
+            Self::Downloads => 1,
+            Self::Inbox => 2,
+            Self::VmPreview => 3,
+            Self::Settings => 0,
         }
     }
 
@@ -66,6 +90,9 @@ pub enum GuiCommand {
     HideWindow,
     FocusWindow,
     SwitchTab(GuiTab),
+    OpenSettings,
+    OpenAbout,
+    ToggleTheme,
     ApplySettings(settings::GuiSettings),
     ReloadSession,
     RequestExit,
@@ -110,50 +137,15 @@ impl SharedGuiState {
     }
 
     pub fn send_cmd(&self, cmd: GuiCommand) {
-        let hwnd = self.main_hwnd.load(Ordering::SeqCst);
         match &cmd {
             GuiCommand::ShowWindow | GuiCommand::FocusWindow => {
                 self.window_visible.store(true, Ordering::SeqCst);
-                if hwnd != 0 {
-                    unsafe {
-                        let h = hwnd as windows_sys::Win32::Foundation::HWND;
-                        windows_sys::Win32::UI::WindowsAndMessaging::ShowWindow(
-                            h,
-                            windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOW,
-                        );
-                        windows_sys::Win32::UI::WindowsAndMessaging::ShowWindow(
-                            h,
-                            windows_sys::Win32::UI::WindowsAndMessaging::SW_RESTORE,
-                        );
-                        windows_sys::Win32::UI::WindowsAndMessaging::SetForegroundWindow(h);
-                    }
-                }
             }
             GuiCommand::HideWindow => {
                 self.window_visible.store(false, Ordering::SeqCst);
-                if hwnd != 0 {
-                    unsafe {
-                        let h = hwnd as windows_sys::Win32::Foundation::HWND;
-                        windows_sys::Win32::UI::WindowsAndMessaging::ShowWindow(
-                            h,
-                            windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE,
-                        );
-                    }
-                }
             }
             GuiCommand::RequestExit => {
                 self.exit_requested.store(true, Ordering::SeqCst);
-                if hwnd != 0 {
-                    unsafe {
-                        let h = hwnd as windows_sys::Win32::Foundation::HWND;
-                        windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
-                            h,
-                            windows_sys::Win32::UI::WindowsAndMessaging::WM_CLOSE,
-                            0,
-                            0,
-                        );
-                    }
-                }
             }
             _ => {}
         }

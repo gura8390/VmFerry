@@ -1,4 +1,6 @@
-//! 虚拟机摆渡车（VmFerry GUI）主窗口实现（Rust + egui / eframe + glow）。
+//! 虚拟机摆渡车（VmFerry GUI）主窗口实现。
+//! 视觉与工程规范严格遵循：澄明原生工具风（D:\codex\_specs\egui-clear-ui.md）
+//! 与桌面交付规范（D:\codex\_specs\desktop-qa.md）。
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -6,7 +8,10 @@ use std::sync::atomic::Ordering;
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Color32, ColorImage, Margin, RichText, Stroke, TextureHandle, Vec2};
+use eframe::egui::{
+    self, Align, ColorImage, CornerRadius, Layout, Margin, Pos2, Rect, RichText, Shadow, Stroke,
+    TextureHandle, Vec2,
+};
 
 use crate::config::{create_instance, HostConfig};
 use crate::host::landing::InboxRecord;
@@ -15,10 +20,18 @@ use crate::host::session::{CliDownloadRow, HostSession, ObserveOptions, UiaTreeO
 use crate::protocol::{ControlStep, ControlWindowInfo, DownloadState, MonitorSnapshot, MouseButton};
 use crate::VERSION;
 
+use super::event_loop;
 use super::mcp_http::{self, McpHttpHandle};
 use super::settings::{default_settings_path, load_settings, save_settings_atomic, GuiSettings};
 use super::startup;
+use super::theme::{
+    self, AccentPreset, DensityMetrics, DensityMode, Palette, ThemeMode, RADIUS_ITEM,
+};
 use super::tray::{self, TrayHandle};
+use super::widgets::{
+    centered_modal, ease_out_cubic, nav_item, responsive_setting_row, segment_bar, status_badge,
+    status_banner, styled_button, surface_card, toggle_switch, ButtonVariant, StatusKind,
+};
 use super::{GuiCommand, GuiTab, LaunchOptions, SharedGuiState, APP_ICON_ICO, APP_NAME_ZH};
 
 fn load_window_icon() -> Option<egui::IconData> {
@@ -29,57 +42,6 @@ fn load_window_icon() -> Option<egui::IconData> {
         width,
         height,
     })
-}
-
-fn configure_chinese_fonts(ctx: &egui::Context) {
-    let mut fonts = egui::FontDefinitions::default();
-    let candidates = [
-        r"C:\Windows\Fonts\msyh.ttc",
-        r"C:\Windows\Fonts\msyh.ttf",
-        r"C:\Windows\Fonts\simhei.ttf",
-        r"C:\Windows\Fonts\simsun.ttc",
-    ];
-    for path in candidates {
-        if let Ok(bytes) = std::fs::read(path) {
-            fonts
-                .font_data
-                .insert("zh_sans".to_owned(), egui::FontData::from_owned(bytes).into());
-            fonts
-                .families
-                .entry(egui::FontFamily::Proportional)
-                .or_default()
-                .insert(0, "zh_sans".to_owned());
-            fonts
-                .families
-                .entry(egui::FontFamily::Monospace)
-                .or_default()
-                .push("zh_sans".to_owned());
-            break;
-        }
-    }
-    ctx.set_fonts(fonts);
-}
-
-fn apply_theme(ctx: &egui::Context, theme: &str) {
-    let mut visuals = if theme == "dark" {
-        egui::Visuals::dark()
-    } else {
-        egui::Visuals::light()
-    };
-    visuals.window_corner_radius = egui::CornerRadius::same(8);
-    visuals.widgets.noninteractive.corner_radius = egui::CornerRadius::same(6);
-    visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(6);
-    visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(6);
-    visuals.widgets.active.corner_radius = egui::CornerRadius::same(6);
-    if theme != "dark" {
-        visuals.panel_fill = Color32::from_rgb(246, 248, 250);
-        visuals.extreme_bg_color = Color32::WHITE;
-        visuals.selection.bg_fill = Color32::from_rgb(13, 115, 119);
-    } else {
-        visuals.panel_fill = Color32::from_rgb(22, 27, 34);
-        visuals.selection.bg_fill = Color32::from_rgb(20, 145, 155);
-    }
-    ctx.set_visuals(visuals);
 }
 
 fn format_bytes(bytes: u64) -> String {
@@ -151,14 +113,15 @@ enum DownloadFilter {
     Unpulled,
 }
 
-struct Toast {
+struct BannerNotice {
+    kind: StatusKind,
     text: String,
-    is_error: bool,
     created: Instant,
 }
 
 struct SetupWizardState {
     open: bool,
+    opened_at: Instant,
     out_dir: String,
     guest_addr: String,
     guest_download_dir: String,
@@ -170,6 +133,7 @@ impl Default for SetupWizardState {
     fn default() -> Self {
         Self {
             open: false,
+            opened_at: Instant::now(),
             out_dir: r"D:\VmFerrySetup".to_string(),
             guest_addr: "192.168.56.101:47820".to_string(),
             guest_download_dir: r"C:\Users\VmFerry\Downloads".to_string(),
@@ -184,13 +148,28 @@ struct VmFerryApp {
     cmd_rx: mpsc::Receiver<GuiCommand>,
     worker_tx: mpsc::Sender<WorkerMsg>,
     worker_rx: mpsc::Receiver<WorkerMsg>,
-    _tray: Option<TrayHandle>,
-    _mcp: Option<McpHttpHandle>,
+    tray: Option<TrayHandle>,
+    mcp: Option<McpHttpHandle>,
 
+    // 视觉与动画状态
     tab: GuiTab,
+    last_tab_change: Instant,
+    tab_slide_dir: f32,
+    indicator_y: Option<f32>,
+    last_window_w: f32,
+    sidebar_target_w: f32,
+    settings_open: bool,
+    settings_opened_at: Instant,
+    about_open: bool,
+    about_opened_at: Instant,
+    delete_opened_at: Instant,
+    applied_dark_titlebar: Option<bool>,
+    applied_theme_sig: (String, String, String),
+    reduced_motion: bool,
+
     settings: GuiSettings,
     autostart_enabled: bool,
-    toast: Option<Toast>,
+    notice: Option<BannerNotice>,
     busy_label: Option<String>,
 
     // 概览与连接状态
@@ -235,13 +214,22 @@ impl VmFerryApp {
         tray: Option<TrayHandle>,
         mcp: Option<McpHttpHandle>,
     ) -> Self {
-        configure_chinese_fonts(&cc.egui_ctx);
+        theme::setup_fonts(&cc.egui_ctx);
         let settings = shared
             .settings
             .lock()
             .map(|g| g.clone())
             .unwrap_or_default();
-        apply_theme(&cc.egui_ctx, &settings.theme);
+
+        let p = theme::resolve_palette(
+            ThemeMode::from_str(&settings.theme),
+            AccentPreset::from_str(&settings.accent),
+        );
+        let m = DensityMetrics::from_mode(DensityMode::from_str(&settings.density));
+        theme::apply_visuals(&cc.egui_ctx, &p, &m);
+        let hwnd = shared.main_hwnd.load(Ordering::SeqCst);
+        theme::apply_titlebar_theme(hwnd, p.dark);
+
         if let Ok(mut g) = shared.egui_ctx.lock() {
             *g = Some(cc.egui_ctx.clone());
         }
@@ -255,17 +243,35 @@ impl VmFerryApp {
                     .map(|s| (s.ledger().to_vec(), Some(s.config().clone())))
             })
             .unwrap_or_else(|| (Vec::new(), None));
+        let theme_sig = (
+            settings.theme.clone(),
+            settings.accent.clone(),
+            settings.density.clone(),
+        );
         let mut app = Self {
             shared,
             cmd_rx,
             worker_tx,
             worker_rx,
-            _tray: tray,
-            _mcp: mcp,
+            tray,
+            mcp,
             tab: GuiTab::Overview,
+            last_tab_change: Instant::now() - Duration::from_secs(1),
+            tab_slide_dir: 1.0,
+            indicator_y: None,
+            last_window_w: 1080.0,
+            sidebar_target_w: 160.0,
+            settings_open: false,
+            settings_opened_at: Instant::now(),
+            about_open: false,
+            about_opened_at: Instant::now(),
+            delete_opened_at: Instant::now(),
+            applied_dark_titlebar: if hwnd != 0 { Some(p.dark) } else { None },
+            applied_theme_sig: theme_sig,
+            reduced_motion: theme::prefers_reduced_motion(),
             settings,
             autostart_enabled: startup::is_enabled(),
-            toast: None,
+            notice: None,
             busy_label: None,
             ping_status: "尚未检测连接".to_string(),
             ping_ok: None,
@@ -299,16 +305,84 @@ impl VmFerryApp {
         app
     }
 
-    fn set_toast(&mut self, text: impl Into<String>, is_error: bool) {
-        self.toast = Some(Toast {
+    fn current_palette_and_metrics(&self) -> (Palette, DensityMetrics) {
+        let p = theme::resolve_palette(
+            ThemeMode::from_str(&self.settings.theme),
+            AccentPreset::from_str(&self.settings.accent),
+        );
+        let m = DensityMetrics::from_mode(DensityMode::from_str(&self.settings.density));
+        (p, m)
+    }
+
+    fn sync_theme_if_needed(&mut self, ctx: &egui::Context, p: &Palette, m: &DensityMetrics) {
+        let sig = (
+            self.settings.theme.clone(),
+            self.settings.accent.clone(),
+            self.settings.density.clone(),
+        );
+        if sig != self.applied_theme_sig {
+            theme::apply_visuals(ctx, p, m);
+            self.applied_theme_sig = sig;
+        }
+        let hwnd = self.shared.main_hwnd.load(Ordering::SeqCst);
+        if hwnd != 0 && self.applied_dark_titlebar != Some(p.dark) {
+            theme::apply_titlebar_theme(hwnd, p.dark);
+            self.applied_dark_titlebar = Some(p.dark);
+        }
+    }
+
+    fn set_notice(&mut self, kind: StatusKind, text: impl Into<String>) {
+        self.notice = Some(BannerNotice {
+            kind,
             text: text.into(),
-            is_error,
             created: Instant::now(),
         });
     }
 
+    fn switch_tab(&mut self, next: GuiTab, ctx: &egui::Context) {
+        if next == GuiTab::Settings {
+            self.settings_open = true;
+            self.settings_opened_at = Instant::now();
+            if let Ok(mut g) = self.shared.active_tab.lock() {
+                *g = GuiTab::Settings;
+            }
+            ctx.request_repaint();
+            return;
+        }
+        if self.tab != next {
+            self.tab_slide_dir = if next.nav_index() >= self.tab.nav_index() {
+                1.0
+            } else {
+                -1.0
+            };
+            self.tab = next;
+            self.last_tab_change = Instant::now();
+            if let Ok(mut g) = self.shared.active_tab.lock() {
+                *g = next;
+            }
+            if next == GuiTab::Downloads && self.config_draft.is_some() {
+                self.trigger_refresh_downloads(ctx);
+            } else if next == GuiTab::Inbox {
+                self.sync_from_session();
+            }
+            ctx.request_repaint();
+        }
+    }
+
+    fn persist_gui_settings(&mut self) {
+        match save_settings_atomic(&self.shared.settings_path, &self.settings) {
+            Ok(()) => {
+                if let Ok(mut g) = self.shared.settings.lock() {
+                    *g = self.settings.clone();
+                }
+            }
+            Err(e) => self.set_notice(StatusKind::Danger, e),
+        }
+    }
+
     fn sync_from_session(&mut self) {
-        if let Ok(mut guard) = self.shared.session.lock() {
+        // UI 线程绝不阻塞等待后台网络线程持有的 session 锁；用 try_lock 彻底杜绝界面卡死。
+        if let Ok(mut guard) = self.shared.session.try_lock() {
             if let Some(sess) = guard.as_mut() {
                 let _ = sess.reload_ledger();
                 self.inbox_records = sess.ledger().to_vec();
@@ -323,21 +397,27 @@ impl VmFerryApp {
     fn load_config_file(&mut self, path: PathBuf, ctx: &egui::Context) {
         match HostSession::load(&path) {
             Ok(sess) => {
-                let path_str = path.to_string_lossy().into_owned();
-                self.settings.host_config_path = path_str;
-                let _ = save_settings_atomic(&self.shared.settings_path, &self.settings);
-                if let Ok(mut g) = self.shared.settings.lock() {
-                    *g = self.settings.clone();
-                }
-                if let Ok(mut g) = self.shared.session.lock() {
+                self.settings.host_config_path = path.to_string_lossy().into_owned();
+                self.persist_gui_settings();
+                let replaced = if let Ok(mut g) = self.shared.session.try_lock() {
                     *g = Some(sess);
+                    true
+                } else {
+                    false
+                };
+                if !replaced {
+                    self.set_notice(
+                        StatusKind::Warning,
+                        "后台网络操作进行中，请稍后重试加载配置",
+                    );
+                    return;
                 }
                 self.sync_from_session();
-                self.set_toast("已加载宿主机配置文件", false);
+                self.set_notice(StatusKind::Success, "已加载宿主机配置文件");
                 self.trigger_ping(ctx);
             }
             Err(e) => {
-                self.set_toast(format!("加载配置失败：{}", e.display_zh()), true);
+                self.set_notice(StatusKind::Danger, format!("加载配置失败：{}", e.display_zh()));
             }
         }
     }
@@ -385,7 +465,7 @@ impl VmFerryApp {
     fn trigger_submit_download(&mut self, ctx: &egui::Context) {
         let url = self.submit_url.trim().to_string();
         if url.is_empty() {
-            self.set_toast("请先输入下载链接", true);
+            self.set_notice(StatusKind::Warning, "请先输入下载链接");
             return;
         }
         let dl = self.submit_downloader.trim().to_string();
@@ -465,7 +545,6 @@ impl VmFerryApp {
             let res = match shared.session.lock() {
                 Ok(mut guard) => match guard.as_mut() {
                     Some(sess) => {
-                        // 同时刷新 MCP 会话映射以便观察/UIA 使用 cw-...
                         let _ = sess.op_vm_windows_list();
                         sess.cli_control_windows().map_err(|e| e.display_zh())
                     }
@@ -546,7 +625,7 @@ impl VmFerryApp {
 
     fn trigger_act(&mut self, steps: Vec<ControlStep>, ctx: &egui::Context) {
         let Some(frame_id) = self.preview_frame_id.clone() else {
-            self.set_toast("请先抓取虚拟机画面后再执行操控动作", true);
+            self.set_notice(StatusKind::Warning, "请先抓取虚拟机画面后再执行操控动作");
             return;
         };
         let shared = Arc::clone(&self.shared);
@@ -649,7 +728,7 @@ impl VmFerryApp {
             .clone()
             .filter(|id| id.starts_with("cw-"))
         else {
-            self.set_toast("请先在下拉框中选择一个控制窗口（cw-...）", true);
+            self.set_notice(StatusKind::Warning, "请先在下拉框中选择一个控制窗口（cw-...）");
             return;
         };
         let shared = Arc::clone(&self.shared);
@@ -683,8 +762,9 @@ impl VmFerryApp {
     fn drain_commands(&mut self, ctx: &egui::Context) {
         while let Ok(cmd) = self.cmd_rx.try_recv() {
             match cmd {
-                GuiCommand::ShowWindow => {
+                GuiCommand::ShowWindow | GuiCommand::FocusWindow => {
                     self.shared.window_visible.store(true, Ordering::SeqCst);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
@@ -692,19 +772,28 @@ impl VmFerryApp {
                     self.shared.window_visible.store(false, Ordering::SeqCst);
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
                 }
-                GuiCommand::FocusWindow => {
-                    self.shared.window_visible.store(true, Ordering::SeqCst);
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                }
                 GuiCommand::SwitchTab(tab) => {
-                    self.tab = tab;
-                    if let Ok(mut g) = self.shared.active_tab.lock() {
-                        *g = tab;
-                    }
+                    self.switch_tab(tab, ctx);
+                }
+                GuiCommand::OpenSettings => {
+                    self.settings_open = true;
+                    self.settings_opened_at = Instant::now();
+                }
+                GuiCommand::OpenAbout => {
+                    self.about_open = true;
+                    self.about_opened_at = Instant::now();
+                }
+                GuiCommand::ToggleTheme => {
+                    let cur = ThemeMode::from_str(&self.settings.theme);
+                    let is_dark = match cur {
+                        ThemeMode::Dark => true,
+                        ThemeMode::Light => false,
+                        ThemeMode::System => theme::is_windows_dark_theme(),
+                    };
+                    self.settings.theme = if is_dark { "light" } else { "dark" }.to_string();
+                    self.persist_gui_settings();
                 }
                 GuiCommand::ApplySettings(next) => {
-                    apply_theme(ctx, &next.theme);
                     self.settings = next;
                     self.autostart_enabled = startup::is_enabled();
                 }
@@ -736,34 +825,37 @@ impl VmFerryApp {
                     self.downloads = rows;
                     self.sync_from_session();
                 }
-                WorkerMsg::DownloadsDone(Err(e)) => self.set_toast(e, true),
+                WorkerMsg::DownloadsDone(Err(e)) => self.set_notice(StatusKind::Danger, e),
                 WorkerMsg::SubmitDone(Ok(m)) => {
                     self.submit_url.clear();
-                    self.set_toast(m, false);
+                    self.set_notice(StatusKind::Success, m);
                     self.trigger_refresh_downloads(ctx);
                 }
-                WorkerMsg::SubmitDone(Err(e)) => self.set_toast(e, true),
+                WorkerMsg::SubmitDone(Err(e)) => self.set_notice(StatusKind::Danger, e),
                 WorkerMsg::PullDone(Ok(rec)) => {
                     self.sync_from_session();
-                    self.set_toast(
+                    self.set_notice(
+                        StatusKind::Success,
                         format!("已拉取并校验落盘：{}（{}）", rec.file_name, rec.inbox_id),
-                        false,
                     );
                 }
-                WorkerMsg::PullDone(Err(e)) => self.set_toast(e, true),
+                WorkerMsg::PullDone(Err(e)) => self.set_notice(StatusKind::Danger, e),
                 WorkerMsg::DeleteDone(Ok((id, freed))) => {
-                    self.set_toast(
+                    self.set_notice(
+                        StatusKind::Success,
                         format!("已删除虚拟机原文件 {id}，释放 {}", format_bytes(freed)),
-                        false,
                     );
                     self.trigger_refresh_downloads(ctx);
                 }
-                WorkerMsg::DeleteDone(Err(e)) => self.set_toast(e, true),
+                WorkerMsg::DeleteDone(Err(e)) => self.set_notice(StatusKind::Danger, e),
                 WorkerMsg::WindowsDone(Ok(list)) => {
                     self.vm_windows = list;
-                    self.set_toast(format!("已发现 {} 个可见窗口", self.vm_windows.len()), false);
+                    self.set_notice(
+                        StatusKind::Info,
+                        format!("找到 {} 项可见窗口", self.vm_windows.len()),
+                    );
                 }
-                WorkerMsg::WindowsDone(Err(e)) => self.set_toast(e, true),
+                WorkerMsg::WindowsDone(Err(e)) => self.set_notice(StatusKind::Danger, e),
                 WorkerMsg::ObserveDone(Ok(frame)) => {
                     let img = ColorImage::from_rgba_unmultiplied(
                         [frame.width as usize, frame.height as usize],
@@ -775,226 +867,421 @@ impl VmFerryApp {
                     self.preview_frame_id = frame.frame_id;
                     self.preview_ocr_text = frame.ocr_text;
                     self.preview_ocr_boxes = frame.ocr_boxes;
-                    self.set_toast(
+                    self.set_notice(
+                        StatusKind::Success,
                         format!("已抓取画面 {}×{}", frame.width, frame.height),
-                        false,
                     );
                 }
-                WorkerMsg::ObserveDone(Err(e)) => self.set_toast(e, true),
+                WorkerMsg::ObserveDone(Err(e)) => self.set_notice(StatusKind::Danger, e),
                 WorkerMsg::ActDone(Ok(m)) => {
-                    self.set_toast(m, false);
+                    self.set_notice(StatusKind::Success, m);
                     self.trigger_observe(false, ctx);
                 }
-                WorkerMsg::ActDone(Err(e)) => self.set_toast(e, true),
+                WorkerMsg::ActDone(Err(e)) => self.set_notice(StatusKind::Danger, e),
                 WorkerMsg::ShellDone(Ok(out)) => self.shell_output = out,
-                WorkerMsg::ShellDone(Err(e)) => self.set_toast(e, true),
+                WorkerMsg::ShellDone(Err(e)) => self.set_notice(StatusKind::Danger, e),
                 WorkerMsg::ClipboardGetDone(Ok(t)) => {
                     self.clipboard_text = t;
-                    self.set_toast("已读取虚拟机剪贴板", false);
+                    self.set_notice(StatusKind::Success, "已读取虚拟机剪贴板");
                 }
-                WorkerMsg::ClipboardGetDone(Err(e)) => self.set_toast(e, true),
+                WorkerMsg::ClipboardGetDone(Err(e)) => self.set_notice(StatusKind::Danger, e),
                 WorkerMsg::ClipboardSetDone(Ok(n)) => {
-                    self.set_toast(format!("已写入虚拟机剪贴板（{n} 字符）"), false);
+                    self.set_notice(StatusKind::Success, format!("已写入虚拟机剪贴板（{n} 字符）"));
                 }
-                WorkerMsg::ClipboardSetDone(Err(e)) => self.set_toast(e, true),
+                WorkerMsg::ClipboardSetDone(Err(e)) => self.set_notice(StatusKind::Danger, e),
                 WorkerMsg::UiaTreeDone(Ok(tree)) => self.uia_output = tree,
-                WorkerMsg::UiaTreeDone(Err(e)) => self.set_toast(e, true),
+                WorkerMsg::UiaTreeDone(Err(e)) => self.set_notice(StatusKind::Danger, e),
             }
         }
     }
 
-    fn render_sidebar(&mut self, ctx: &egui::Context) {
-        egui::SidePanel::left("nav_sidebar")
-            .resizable(false)
-            .exact_width(180.0)
+    fn render_sidebar(&mut self, ctx: &egui::Context, p: &Palette, m: &DensityMetrics) {
+        let win_w = ctx.content_rect().width().max(820.0);
+        if (win_w - self.last_window_w).abs() > 2.0 {
+            self.last_window_w = win_w;
+            self.sidebar_target_w = (win_w * 0.10).clamp(76.0, 280.0).round();
+        }
+
+        let panel_resp = egui::SidePanel::left("clear_nav_sidebar")
+            .resizable(true)
+            .default_width(self.sidebar_target_w)
+            .width_range(76.0..=280.0)
             .frame(
-                egui::Frame::side_top_panel(&ctx.style())
-                    .inner_margin(Margin::symmetric(12, 14)),
+                egui::Frame::new()
+                    .fill(p.bg_canvas)
+                    .stroke(Stroke::NONE)
+                    .inner_margin(Margin::symmetric(10, 14)),
             )
             .show(ctx, |ui| {
-                ui.vertical(|ui| {
-                    ui.label(
-                        RichText::new(APP_NAME_ZH)
-                            .size(18.0)
-                            .strong()
-                            .color(Color32::from_rgb(13, 115, 119)),
-                    );
-                    ui.label(RichText::new(format!("VmFerry v{VERSION}")).small().weak());
-                    ui.add_space(14.0);
+                let panel_w = ui.max_rect().width() + 20.0;
+                let compact = panel_w < 148.0;
 
-                    for tab in [
+                ui.vertical(|ui| {
+                    if compact {
+                        ui.with_layout(Layout::top_down(Align::Center), |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new("摆渡")
+                                        .size(m.h3_size)
+                                        .strong()
+                                        .color(p.accent_primary),
+                                )
+                                .selectable(true),
+                            );
+                        });
+                    } else {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(APP_NAME_ZH)
+                                    .size(m.h3_size)
+                                    .strong()
+                                    .color(p.accent_primary),
+                            )
+                            .selectable(true),
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!("v{VERSION}"))
+                                    .size(m.caption_size)
+                                    .color(p.text_muted),
+                            )
+                            .selectable(true),
+                        );
+                    }
+                    ui.add_space(16.0);
+
+                    let nav_tabs = [
                         GuiTab::Overview,
                         GuiTab::Downloads,
                         GuiTab::Inbox,
                         GuiTab::VmPreview,
-                        GuiTab::Settings,
-                    ] {
+                    ];
+                    let mut active_rect: Option<Rect> = None;
+                    let mut clicked_tab: Option<GuiTab> = None;
+                    for tab in nav_tabs {
                         let selected = self.tab == tab;
-                        let btn = egui::Button::new(
-                            RichText::new(tab.title()).size(14.0).color(if selected {
-                                Color32::WHITE
-                            } else {
-                                ui.visuals().text_color()
-                            }),
-                        )
-                        .min_size(Vec2::new(152.0, 34.0))
-                        .fill(if selected {
-                            Color32::from_rgb(13, 115, 119)
-                        } else {
-                            Color32::TRANSPARENT
-                        });
-                        if ui.add(btn).clicked() {
-                            self.tab = tab;
-                            if let Ok(mut g) = self.shared.active_tab.lock() {
-                                *g = tab;
-                            }
-                            if tab == GuiTab::Downloads && self.config_draft.is_some() {
-                                self.trigger_refresh_downloads(ctx);
-                            } else if tab == GuiTab::Inbox {
-                                self.sync_from_session();
-                            }
+                        let resp = nav_item(
+                            ui,
+                            tab.title(),
+                            tab.short_title(),
+                            compact,
+                            selected,
+                            p,
+                            m,
+                        );
+                        if selected {
+                            active_rect = Some(resp.rect);
+                        }
+                        if resp.clicked() {
+                            clicked_tab = Some(tab);
                         }
                         ui.add_space(4.0);
                     }
 
-                    ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                        let mcp_text = match self.shared.mcp_port.lock().ok().and_then(|g| *g) {
-                            Some(p) => format!("本机 MCP：127.0.0.1:{p}"),
-                            None => "本机 MCP：未启动".to_string(),
+                    // 左侧 3px 品牌强调色指示条（140ms 平滑跟滑）
+                    if let Some(rect) = active_rect {
+                        let target_y = rect.top() + 6.0;
+                        let bar_h = (rect.height() - 12.0).max(14.0);
+                        let current_y = if self.reduced_motion {
+                            target_y
+                        } else {
+                            let prev = self.indicator_y.unwrap_or(target_y);
+                            let dt = ui.input(|i| i.stable_dt).min(0.05);
+                            let step = (dt / 0.14).clamp(0.0, 1.0);
+                            let next = prev + (target_y - prev) * ease_out_cubic(step).max(0.28);
+                            if (target_y - next).abs() > 0.3 {
+                                ctx.request_repaint();
+                                next
+                            } else {
+                                target_y
+                            }
                         };
-                        ui.label(RichText::new(mcp_text).small().weak());
-                        ui.add_space(2.0);
-                        let dot_color = match self.ping_ok {
-                            Some(true) => Color32::from_rgb(34, 154, 78),
-                            Some(false) => Color32::from_rgb(209, 67, 67),
-                            None => Color32::GRAY,
-                        };
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("●").color(dot_color));
-                            ui.label(
-                                RichText::new(match self.ping_ok {
-                                    Some(true) => "虚拟机已连接",
-                                    Some(false) => "未连接",
-                                    None => "待检测",
-                                })
-                                .small(),
-                            );
-                        });
+                        self.indicator_y = Some(current_y);
+                        let bar_rect = Rect::from_min_size(
+                            Pos2::new(rect.left() + 1.0, current_y),
+                            Vec2::new(3.0, bar_h),
+                        );
+                        ui.painter()
+                            .rect_filled(bar_rect, CornerRadius::same(2), p.accent_primary);
+                    }
+
+                    if let Some(next) = clicked_tab {
+                        self.switch_tab(next, ctx);
+                    }
+                });
+            });
+
+        // 1px 侧栏右分隔线
+        let sep_x = panel_resp.response.rect.right();
+        let top = panel_resp.response.rect.top();
+        let bottom = panel_resp.response.rect.bottom();
+        ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Background,
+            egui::Id::new("sidebar_sep"),
+        ))
+        .line_segment(
+            [Pos2::new(sep_x, top), Pos2::new(sep_x, bottom)],
+            Stroke::new(1.0, p.border_subtle),
+        );
+    }
+
+    fn render_top_header(&mut self, ctx: &egui::Context, p: &Palette, m: &DensityMetrics) {
+        egui::TopBottomPanel::top("clear_top_header")
+            .frame(
+                egui::Frame::new()
+                    .fill(p.bg_surface)
+                    .stroke(Stroke::NONE)
+                    .inner_margin(Margin::symmetric(m.header_pad_x, m.header_pad_y)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(self.tab.title())
+                                .size(m.h1_size)
+                                .strong()
+                                .color(p.text_primary),
+                        )
+                        .selectable(true),
+                    );
+                    ui.add_space(10.0);
+                    match self.ping_ok {
+                        Some(true) => status_badge(ui, StatusKind::Success, "已连接", p, m),
+                        Some(false) => status_badge(ui, StatusKind::Danger, "未连接", p, m),
+                        None => status_badge(ui, StatusKind::Info, "待检测", p, m),
+                    }
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if styled_button(ui, "关于", ButtonVariant::Secondary, p, m).clicked() {
+                            self.about_open = true;
+                            self.about_opened_at = Instant::now();
+                        }
+                        if styled_button(ui, "设置", ButtonVariant::Secondary, p, m).clicked() {
+                            self.settings_open = true;
+                            self.settings_opened_at = Instant::now();
+                        }
                     });
                 });
             });
     }
 
-    fn render_overview(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        ui.heading("概览与连接");
-        ui.add_space(8.0);
+    fn render_overview(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        p: &Palette,
+        m: &DensityMetrics,
+    ) {
+        surface_card(ui, p, m, |ui| {
+            ui.add(
+                egui::Label::new(
+                    RichText::new("连接与配置文件")
+                        .size(m.h3_size)
+                        .strong()
+                        .color(p.text_primary),
+                )
+                .selectable(true),
+            );
+            ui.add_space(6.0);
+            let path_txt = if self.settings.host_config_path.is_empty() {
+                "尚未加载配置文件，请选择 host.toml 或通过向导新建。"
+            } else {
+                &self.settings.host_config_path
+            };
+            ui.add(
+                egui::Label::new(
+                    RichText::new(path_txt)
+                        .size(m.secondary_size)
+                        .color(p.text_secondary),
+                )
+                .selectable(true)
+                .wrap(),
+            );
+            ui.add_space(m.row_gap);
 
-        egui::Frame::group(ui.style())
-            .inner_margin(Margin::same(14))
-            .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("配置文件：").strong());
-                    let path_txt = if self.settings.host_config_path.is_empty() {
-                        "未加载（请选择 host.toml 或使用向导生成）"
-                    } else {
-                        &self.settings.host_config_path
-                    };
-                    ui.label(path_txt);
-                });
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    if ui.button("选择 host.toml…").clicked() {
-                        if let Some(p) = rfd::FileDialog::new()
-                            .add_filter("TOML 配置", &["toml"])
-                            .pick_file()
-                        {
-                            self.load_config_file(p, ctx);
-                        }
-                    }
-                    if ui.button("新建密钥与配置向导").clicked() {
-                        self.wizard.open = true;
-                        self.wizard.feedback.clear();
-                    }
-                    if ui
-                        .add_enabled(self.config_draft.is_some(), egui::Button::new("测试连接"))
-                        .clicked()
+            // 同组操作按钮：一个主按钮 + 次按钮等高共轴
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled_ui(
+                        self.config_draft.is_some() && self.busy_label.is_none(),
+                        |ui| styled_button(ui, "测试连接", ButtonVariant::Primary, p, m),
+                    )
+                    .inner
+                    .clicked()
+                {
+                    self.trigger_ping(ctx);
+                }
+                if styled_button(ui, "选择 host.toml…", ButtonVariant::Secondary, p, m).clicked() {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("TOML 配置", &["toml"])
+                        .pick_file()
                     {
-                        self.trigger_ping(ctx);
+                        self.load_config_file(path, ctx);
                     }
-                });
-                ui.add_space(8.0);
-                ui.label(format!("连接状态：{}", self.ping_status));
+                }
+                if styled_button(ui, "新建密钥与配置向导", ButtonVariant::Secondary, p, m)
+                    .clicked()
+                {
+                    self.wizard.open = true;
+                    self.wizard.opened_at = Instant::now();
+                    self.wizard.feedback.clear();
+                }
             });
 
-        ui.add_space(12.0);
-        if let Some(cfg) = &self.config_draft {
-            egui::Frame::group(ui.style())
-                .inner_margin(Margin::same(14))
-                .show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    ui.label(RichText::new("当前实例摘要").strong().size(15.0));
-                    ui.add_space(6.0);
-                    egui::Grid::new("overview_grid")
-                        .num_columns(2)
-                        .spacing([18.0, 6.0])
-                        .show(ui, |ui| {
-                            ui.label("虚拟机地址");
-                            ui.monospace(&cfg.guest_addr);
-                            ui.end_row();
-                            ui.label("宿主机收件箱");
-                            ui.monospace(&cfg.inbox_dir);
-                            ui.end_row();
-                            ui.label("本地 OCR");
-                            ui.label(if cfg.ocr.enabled {
-                                format!(
-                                    "已启用（语言：{}，格式：{}，省略 PNG：{}）",
-                                    cfg.ocr.language,
-                                    cfg.ocr.output_format,
-                                    if cfg.ocr.omit_image { "是" } else { "否" }
+            ui.add_space(m.row_gap);
+            let status_kind = match self.ping_ok {
+                Some(true) => StatusKind::Success,
+                Some(false) => StatusKind::Danger,
+                None => StatusKind::Info,
+            };
+            status_banner(ui, status_kind, &self.ping_status, p, m);
+        });
+
+        ui.add_space(m.section_gap);
+
+        if let Some(cfg) = self.config_draft.clone() {
+            surface_card(ui, p, m, |ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new("当前实例摘要")
+                            .size(m.h3_size)
+                            .strong()
+                            .color(p.text_primary),
+                    )
+                    .selectable(true),
+                );
+                ui.add_space(8.0);
+                egui::Grid::new("clear_overview_grid")
+                    .num_columns(2)
+                    .spacing([20.0, 8.0])
+                    .show(ui, |ui| {
+                        let kv = |ui: &mut egui::Ui, k: &str, v: &str, mono: bool| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(k)
+                                        .size(m.secondary_size)
+                                        .color(p.text_secondary),
                                 )
+                                .selectable(true),
+                            );
+                            let rt = if mono {
+                                RichText::new(v)
+                                    .monospace()
+                                    .size(m.secondary_size)
+                                    .color(p.text_primary)
                             } else {
-                                "未启用".to_string()
-                            });
+                                RichText::new(v).size(m.body_size).color(p.text_primary)
+                            };
+                            ui.add(egui::Label::new(rt).selectable(true).wrap());
                             ui.end_row();
-                            ui.label("虚拟机桌面控制");
-                            ui.label(if cfg.control.enabled {
+                        };
+                        kv(ui, "虚拟机地址", &cfg.guest_addr, true);
+                        kv(ui, "宿主机收件箱", &cfg.inbox_dir, true);
+                        let ocr_desc = if cfg.ocr.enabled {
+                            format!(
+                                "已启用（模型 {}，格式 {}，省略 PNG：{}）",
+                                cfg.ocr.language,
+                                cfg.ocr.output_format,
+                                if cfg.ocr.omit_image { "是" } else { "否" }
+                            )
+                        } else {
+                            "未启用".to_string()
+                        };
+                        kv(ui, "本地 OCR", &ocr_desc, false);
+                        kv(
+                            ui,
+                            "虚拟机桌面控制",
+                            if cfg.control.enabled {
                                 "已启用（需 guest.toml 同步开启）"
                             } else {
                                 "未启用（仅下载监控与摆渡）"
-                            });
-                            ui.end_row();
-                            ui.label("收件箱已落盘文件");
-                            ui.label(format!("{} 个文件", self.inbox_records.len()));
-                            ui.end_row();
-                        });
-                });
+                            },
+                            false,
+                        );
+                        kv(
+                            ui,
+                            "收件箱已落盘文件",
+                            &format!("{} 项", self.inbox_records.len()),
+                            false,
+                        );
+                    });
+            });
+        } else {
+            surface_card(ui, p, m, |ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new("尚未加载实例配置")
+                            .size(m.h3_size)
+                            .strong()
+                            .color(p.text_primary),
+                    )
+                    .selectable(true),
+                );
+                ui.add_space(4.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new("请点击上方“选择 host.toml…”加载已有配置，或点击“新建密钥与配置向导”一键生成。")
+                            .size(m.secondary_size)
+                            .color(p.text_secondary),
+                    )
+                    .selectable(true)
+                    .wrap(),
+                );
+            });
         }
     }
 
-    fn render_downloads(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        ui.horizontal(|ui| {
-            ui.heading("虚拟机下载监控与摆渡");
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .add_enabled(self.config_draft.is_some(), egui::Button::new("立即刷新"))
-                    .clicked()
-                {
-                    self.trigger_refresh_downloads(ctx);
-                }
-            });
-        });
-        ui.add_space(6.0);
-
-        // 提交下载链接栏
-        egui::Frame::group(ui.style())
-            .inner_margin(Margin::same(10))
-            .show(ui, |ui| {
+    fn render_downloads(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        p: &Palette,
+        m: &DensityMetrics,
+    ) {
+        // 提交下载链接卡片
+        surface_card(ui, p, m, |ui| {
+            let avail = ui.available_width();
+            let narrow = avail < 640.0;
+            if narrow {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.submit_url)
+                        .desired_width(avail)
+                        .hint_text("粘贴 http / https / magnet / thunder 链接…"),
+                );
+                ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    ui.label("提交链接：");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.submit_downloader)
+                            .desired_width(140.0)
+                            .hint_text("下载器（可选）"),
+                    );
+                    if ui
+                        .add_enabled_ui(
+                            self.config_draft.is_some() && self.busy_label.is_none(),
+                            |ui| styled_button(ui, "提交下载", ButtonVariant::Primary, p, m),
+                        )
+                        .inner
+                        .clicked()
+                    {
+                        self.trigger_submit_download(ctx);
+                    }
+                    if ui
+                        .add_enabled_ui(
+                            self.config_draft.is_some() && self.busy_label.is_none(),
+                            |ui| styled_button(ui, "立即刷新", ButtonVariant::Secondary, p, m),
+                        )
+                        .inner
+                        .clicked()
+                    {
+                        self.trigger_refresh_downloads(ctx);
+                    }
+                });
+            } else {
+                ui.horizontal(|ui| {
+                    let url_w = (avail - 330.0).max(180.0);
                     ui.add(
                         egui::TextEdit::singleline(&mut self.submit_url)
-                            .desired_width(ui.available_width() - 240.0)
+                            .desired_width(url_w)
                             .hint_text("粘贴 http / https / magnet / thunder 链接…"),
                     );
                     ui.add(
@@ -1003,49 +1290,30 @@ impl VmFerryApp {
                             .hint_text("下载器(可选)"),
                     );
                     if ui
-                        .add_enabled(self.config_draft.is_some(), egui::Button::new("提交下载"))
+                        .add_enabled_ui(
+                            self.config_draft.is_some() && self.busy_label.is_none(),
+                            |ui| styled_button(ui, "提交下载", ButtonVariant::Primary, p, m),
+                        )
+                        .inner
                         .clicked()
                     {
                         self.trigger_submit_download(ctx);
                     }
+                    if ui
+                        .add_enabled_ui(
+                            self.config_draft.is_some() && self.busy_label.is_none(),
+                            |ui| styled_button(ui, "立即刷新", ButtonVariant::Secondary, p, m),
+                        )
+                        .inner
+                        .clicked()
+                    {
+                        self.trigger_refresh_downloads(ctx);
+                    }
                 });
-            });
-
-        ui.add_space(6.0);
-        // 筛选按钮
-        ui.horizontal(|ui| {
-            for (f, label) in [
-                (DownloadFilter::All, "全部"),
-                (DownloadFilter::Active, "进行中"),
-                (DownloadFilter::Complete, "已完工"),
-                (DownloadFilter::Unpulled, "未拉取"),
-            ] {
-                if ui
-                    .selectable_label(self.download_filter == f, label)
-                    .clicked()
-                {
-                    self.download_filter = f;
-                }
-            }
-            if let Some(snap) = &self.last_snapshot {
-                ui.separator();
-                ui.label(
-                    RichText::new(format!(
-                        "监听：{} | 写入速率：{}/s | 进程监控：{}",
-                        if snap.watcher_active { "正常" } else { "异常" },
-                        format_bytes(snap.downloader_write_bps),
-                        if snap.process_monitoring_configured {
-                            "已配置"
-                        } else {
-                            "未配置"
-                        }
-                    ))
-                    .small()
-                    .weak(),
-                );
             }
         });
-        ui.add_space(6.0);
+
+        ui.add_space(m.row_gap);
 
         let pulled_ids: std::collections::HashSet<&str> = self
             .inbox_records
@@ -1066,117 +1334,140 @@ impl VmFerryApp {
             .cloned()
             .collect();
 
+        // 筛选分段条 + 简洁结果摘要
+        ui.horizontal_wrapped(|ui| {
+            segment_bar(
+                ui,
+                "dl_filter_seg",
+                &mut self.download_filter,
+                &[
+                    (DownloadFilter::All, "全部"),
+                    (DownloadFilter::Active, "进行中"),
+                    (DownloadFilter::Complete, "已完工"),
+                    (DownloadFilter::Unpulled, "未拉取"),
+                ],
+                p,
+                m,
+            );
+            ui.add_space(8.0);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!("找到 {} 项", rows.len()))
+                        .size(m.secondary_size)
+                        .color(p.text_secondary),
+                )
+                .selectable(true),
+            );
+        });
+
+        ui.add_space(m.row_gap);
+
         if rows.is_empty() {
-            ui.centered_and_justified(|ui| {
-                ui.label(
-                    RichText::new("暂无下载任务；点击右上角“立即刷新”或提交新链接。")
-                        .weak(),
+            surface_card(ui, p, m, |ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new("暂无符合条件的下载任务")
+                            .size(m.h3_size)
+                            .strong()
+                            .color(p.text_primary),
+                    )
+                    .selectable(true),
+                );
+                ui.add_space(4.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new("可点击“立即刷新”同步虚拟机下载目录，或在上方提交新的下载链接。")
+                            .size(m.secondary_size)
+                            .color(p.text_secondary),
+                    )
+                    .selectable(true)
+                    .wrap(),
                 );
             });
             return;
         }
 
         let mut pull_target: Option<String> = None;
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            for row in &rows {
-                let is_pulled = pulled_ids.contains(row.remote_id.as_str());
-                egui::Frame::group(ui.style())
-                    .inner_margin(Margin::same(10))
-                    .show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            let (badge, color) = if row.stalled {
-                                ("已卡住", Color32::from_rgb(209, 67, 67))
-                            } else {
-                                match row.state {
-                                    DownloadState::Complete => {
-                                        ("已完工", Color32::from_rgb(34, 154, 78))
-                                    }
-                                    DownloadState::Verifying => {
-                                        ("校验中", Color32::from_rgb(212, 136, 6))
-                                    }
-                                    DownloadState::Downloading => {
-                                        ("下载中", Color32::from_rgb(24, 119, 242))
-                                    }
-                                }
-                            };
-                            ui.label(RichText::new(format!("[{badge}]")).strong().color(color));
-                            ui.label(RichText::new(&row.name).strong());
-                            if is_pulled {
-                                ui.label(
-                                    RichText::new("✓ 已拉入收件箱")
-                                        .small()
-                                        .color(Color32::from_rgb(13, 115, 119)),
-                                );
-                            }
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(format!(
-                                    "ID：{} | 分类：{} | 大小：{} | 静默：{}秒 | 原因：{}",
-                                    row.remote_id,
-                                    row.category.zh(),
-                                    format_bytes(row.size_bytes),
-                                    row.quiet_secs,
-                                    row.reason.zh()
-                                ))
-                                .small()
-                                .weak(),
-                            );
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    let ready = row.exists && row.state == DownloadState::Complete;
-                                    if ui
-                                        .add_enabled(ready, egui::Button::new("删除原文件"))
-                                        .clicked()
-                                    {
-                                        self.pending_delete_id = Some(row.remote_id.clone());
-                                    }
-                                    if ui
-                                        .add_enabled(ready, egui::Button::new("拉取到宿主机"))
-                                        .clicked()
-                                    {
-                                        pull_target = Some(row.remote_id.clone());
-                                    }
-                                },
-                            );
-                        });
+        for row in &rows {
+            let is_pulled = pulled_ids.contains(row.remote_id.as_str());
+            surface_card(ui, p, m, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let (kind, badge_txt) = if row.stalled {
+                        (StatusKind::Danger, "已卡住")
+                    } else {
+                        match row.state {
+                            DownloadState::Complete => (StatusKind::Success, "已完工"),
+                            DownloadState::Verifying => (StatusKind::Warning, "校验中"),
+                            DownloadState::Downloading => (StatusKind::Info, "下载中"),
+                        }
+                    };
+                    status_badge(ui, kind, badge_txt, p, m);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&row.name)
+                                .size(m.body_size)
+                                .strong()
+                                .color(p.text_primary),
+                        )
+                        .selectable(true)
+                        .wrap(),
+                    );
+                    if is_pulled {
+                        status_badge(ui, StatusKind::Success, "已入收件箱", p, m);
+                    }
+                });
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!(
+                                "{} · {} · {} · 静默 {} 秒 · {}",
+                                row.remote_id,
+                                row.category.zh(),
+                                format_bytes(row.size_bytes),
+                                row.quiet_secs,
+                                row.reason.zh()
+                            ))
+                            .size(m.caption_size)
+                            .color(p.text_secondary),
+                        )
+                        .selectable(true),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let ready = row.exists
+                            && row.state == DownloadState::Complete
+                            && self.busy_label.is_none();
+                        if ui
+                            .add_enabled_ui(ready, |ui| {
+                                styled_button(ui, "删除原文件", ButtonVariant::Secondary, p, m)
+                            })
+                            .inner
+                            .clicked()
+                        {
+                            self.pending_delete_id = Some(row.remote_id.clone());
+                            self.delete_opened_at = Instant::now();
+                        }
+                        if ui
+                            .add_enabled_ui(ready, |ui| {
+                                styled_button(ui, "拉取到宿主机", ButtonVariant::Primary, p, m)
+                            })
+                            .inner
+                            .clicked()
+                        {
+                            pull_target = Some(row.remote_id.clone());
+                        }
                     });
-                ui.add_space(4.0);
-            }
-        });
+                });
+            });
+            ui.add_space(m.row_gap);
+        }
+
         if let Some(id) = pull_target {
             self.trigger_pull(id, ctx);
         }
     }
 
-    fn render_inbox(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.heading("宿主机收件箱");
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("刷新台账").clicked() {
-                    self.sync_from_session();
-                }
-                if let Some(cfg) = &self.config_draft {
-                    let inbox_dir = cfg.inbox_dir.clone();
-                    if ui.button("打开收件箱目录").clicked() {
-                        let _ = Command::new("explorer.exe").arg(&inbox_dir).spawn();
-                    }
-                }
-            });
-        });
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            ui.label("搜索：");
-            ui.add(
-                egui::TextEdit::singleline(&mut self.inbox_search)
-                    .desired_width(280.0)
-                    .hint_text("按文件名或 inbox_id 过滤…"),
-            );
-        });
-        ui.add_space(6.0);
-
+    fn render_inbox(&mut self, ui: &mut egui::Ui, p: &Palette, m: &DensityMetrics) {
         let needle = self.inbox_search.trim().to_ascii_lowercase();
         let filtered: Vec<InboxRecord> = self
             .inbox_records
@@ -1190,9 +1481,60 @@ impl VmFerryApp {
             .cloned()
             .collect();
 
+        ui.horizontal_wrapped(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.inbox_search)
+                    .desired_width(260.0)
+                    .hint_text("按文件名或 inbox_id 筛选…"),
+            );
+            if styled_button(ui, "刷新台账", ButtonVariant::Secondary, p, m).clicked() {
+                self.sync_from_session();
+            }
+            if let Some(cfg) = &self.config_draft {
+                let inbox_dir = cfg.inbox_dir.clone();
+                if styled_button(ui, "打开收件箱目录", ButtonVariant::Secondary, p, m).clicked() {
+                    let _ = Command::new("explorer.exe").arg(&inbox_dir).spawn();
+                }
+            }
+            ui.add_space(6.0);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!("找到 {} 项", filtered.len()))
+                        .size(m.secondary_size)
+                        .color(p.text_secondary),
+                )
+                .selectable(true),
+            );
+        });
+        ui.add_space(m.row_gap);
+
         if filtered.is_empty() {
-            ui.centered_and_justified(|ui| {
-                ui.label(RichText::new("收件箱暂无匹配记录。").weak());
+            surface_card(ui, p, m, |ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new("收件箱暂无匹配记录")
+                            .size(m.h3_size)
+                            .strong()
+                            .color(p.text_primary),
+                    )
+                    .selectable(true),
+                );
+                ui.add_space(4.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new("从“下载监控”拉取完工文件后，校验落盘记录会显示在此处。")
+                            .size(m.secondary_size)
+                            .color(p.text_secondary),
+                    )
+                    .selectable(true)
+                    .wrap(),
+                );
+                if !self.inbox_search.is_empty() {
+                    ui.add_space(8.0);
+                    if styled_button(ui, "清空筛选", ButtonVariant::Secondary, p, m).clicked() {
+                        self.inbox_search.clear();
+                    }
+                }
             });
             return;
         }
@@ -1201,73 +1543,123 @@ impl VmFerryApp {
             .config_draft
             .as_ref()
             .map(|c| PathBuf::from(&c.inbox_dir));
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            for rec in &filtered {
-                egui::Frame::group(ui.style())
-                    .inner_margin(Margin::same(10))
-                    .show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(&rec.file_name).strong());
-                            ui.label(
-                                RichText::new("✓ MOTW 已校验")
-                                    .small()
-                                    .color(Color32::from_rgb(34, 154, 78)),
-                            );
-                        });
-                        ui.horizontal(|ui| {
-                            let short_sha: String = rec.sha256.chars().take(12).collect();
-                            ui.label(
-                                RichText::new(format!(
-                                    "{} | {} | {} | SHA-256: {}…",
-                                    rec.inbox_id,
-                                    rec.category.zh(),
-                                    format_bytes(rec.size_bytes),
-                                    short_sha
-                                ))
-                                .small()
-                                .weak(),
-                            );
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if let Some(ref dir) = inbox_dir {
-                                        let full = dir.join(&rec.file_name);
-                                        if ui.button("复制路径").clicked() {
-                                            ui.ctx().copy_text(full.to_string_lossy().into_owned());
-                                            self.set_toast("已复制文件路径到剪贴板", false);
-                                        }
-                                        if ui.button("定位文件").clicked() {
-                                            let _ = Command::new("explorer.exe")
-                                                .arg(format!("/select,{}", full.display()))
-                                                .spawn();
-                                        }
-                                    }
-                                },
-                            );
-                        });
+        for rec in &filtered {
+            surface_card(ui, p, m, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&rec.file_name)
+                                .size(m.body_size)
+                                .strong()
+                                .color(p.text_primary),
+                        )
+                        .selectable(true)
+                        .wrap(),
+                    );
+                    status_badge(ui, StatusKind::Success, "MOTW 已校验", p, m);
+                });
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    let short_sha: String = rec.sha256.chars().take(12).collect();
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!(
+                                "{} · {} · {} · SHA-256 {}…",
+                                rec.inbox_id,
+                                rec.category.zh(),
+                                format_bytes(rec.size_bytes),
+                                short_sha
+                            ))
+                            .size(m.caption_size)
+                            .color(p.text_secondary),
+                        )
+                        .selectable(true),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if let Some(ref dir) = inbox_dir {
+                            let full = dir.join(&rec.file_name);
+                            if styled_button(ui, "复制路径", ButtonVariant::Secondary, p, m)
+                                .clicked()
+                            {
+                                ui.ctx().copy_text(full.to_string_lossy().into_owned());
+                                self.set_notice(StatusKind::Success, "已复制文件路径到剪贴板");
+                            }
+                            if styled_button(ui, "定位文件", ButtonVariant::Secondary, p, m)
+                                .clicked()
+                            {
+                                let _ = Command::new("explorer.exe")
+                                    .arg(format!("/select,{}", full.display()))
+                                    .spawn();
+                            }
+                        }
                     });
-                ui.add_space(4.0);
-            }
-        });
+                });
+            });
+            ui.add_space(m.row_gap);
+        }
     }
 
-    fn render_vm_preview(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        ui.heading("虚拟机实时画面预览、OCR 与操控");
-        ui.add_space(6.0);
-
+    fn render_vm_preview(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        p: &Palette,
+        m: &DensityMetrics,
+    ) {
         let control_enabled = self
             .config_draft
             .as_ref()
             .map(|c| c.control.enabled)
             .unwrap_or(false);
+        let can_act = control_enabled && self.busy_label.is_none();
+
+        if !control_enabled {
+            status_banner(
+                ui,
+                StatusKind::Warning,
+                "当前 host.toml 中 [control] enabled = false，请在右上角「设置」中开启并确保虚拟机 guest.toml 同步开启。",
+                p,
+                m,
+            );
+            ui.add_space(m.row_gap);
+        }
 
         ui.horizontal_wrapped(|ui| {
             if ui
-                .add_enabled(control_enabled, egui::Button::new("刷新窗口列表"))
+                .add_enabled_ui(can_act, |ui| {
+                    styled_button(ui, "抓取并 OCR", ButtonVariant::Primary, p, m)
+                })
+                .inner
+                .clicked()
+            {
+                self.trigger_observe(true, ctx);
+            }
+            if ui
+                .add_enabled_ui(can_act, |ui| {
+                    styled_button(ui, "抓取画面", ButtonVariant::Secondary, p, m)
+                })
+                .inner
+                .clicked()
+            {
+                self.trigger_observe(false, ctx);
+            }
+            if ui
+                .add_enabled_ui(can_act, |ui| {
+                    styled_button(ui, "刷新窗口", ButtonVariant::Secondary, p, m)
+                })
+                .inner
                 .clicked()
             {
                 self.trigger_refresh_windows(ctx);
+            }
+            if ui
+                .add_enabled_ui(can_act, |ui| {
+                    styled_button(ui, "读取 UIA 树", ButtonVariant::Secondary, p, m)
+                })
+                .inner
+                .clicked()
+            {
+                self.trigger_uia_tree(ctx);
             }
             let selected_label = match &self.selected_window_id {
                 None => "完整虚拟桌面".to_string(),
@@ -1293,36 +1685,11 @@ impl VmFerryApp {
                         );
                     }
                 });
-            if ui
-                .add_enabled(control_enabled, egui::Button::new("抓取画面"))
-                .clicked()
-            {
-                self.trigger_observe(false, ctx);
-            }
-            if ui
-                .add_enabled(control_enabled, egui::Button::new("抓取并 OCR"))
-                .clicked()
-            {
-                self.trigger_observe(true, ctx);
-            }
-            if ui
-                .add_enabled(control_enabled, egui::Button::new("读取 UIA 树"))
-                .clicked()
-            {
-                self.trigger_uia_tree(ctx);
-            }
         });
-        if !control_enabled {
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new("提示：当前 host.toml 中 [control] enabled = false，请在“设置与关于”中开启并确保虚拟机 guest.toml 同步开启。")
-                    .color(Color32::from_rgb(212, 136, 6)),
-            );
-        }
-        ui.add_space(6.0);
 
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            // 实时画面预览（点击即操控）
+        ui.add_space(m.row_gap);
+
+        surface_card(ui, p, m, |ui| {
             if let Some(tex) = &self.preview_texture {
                 let avail_w = ui.available_width().max(320.0);
                 let (pw, ph) = self.preview_size;
@@ -1335,7 +1702,7 @@ impl VmFerryApp {
                 let resp = ui.add(
                     egui::Image::new((tex.id(), display_size)).sense(egui::Sense::click()),
                 );
-                if resp.clicked() && control_enabled {
+                if resp.clicked() && can_act {
                     if let Some(pos) = resp.interact_pointer_pos() {
                         let rel = pos - resp.rect.min;
                         let vx = (rel.x / scale).round() as i32;
@@ -1351,57 +1718,94 @@ impl VmFerryApp {
                         );
                     }
                 }
-                ui.label(
-                    RichText::new(format!(
-                        "画面尺寸：{}×{} | 帧 ID：{}（直接点击画面可在虚拟机对应像素左键单击）",
-                        pw,
-                        ph,
-                        self.preview_frame_id.as_deref().unwrap_or("无")
-                    ))
-                    .small()
-                    .weak(),
+                ui.add_space(6.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!(
+                            "画面尺寸：{}×{} · 帧 ID：{}（点击画面可在虚拟机对应像素左键单击）",
+                            pw,
+                            ph,
+                            self.preview_frame_id.as_deref().unwrap_or("无")
+                        ))
+                        .size(m.caption_size)
+                        .color(p.text_secondary),
+                    )
+                    .selectable(true),
                 );
             } else {
-                egui::Frame::group(ui.style())
-                    .inner_margin(Margin::same(24))
-                    .show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        ui.label(RichText::new("点击“抓取画面”或“抓取并 OCR”查看虚拟机实时桌面。").weak());
-                    });
+                ui.add(
+                    egui::Label::new(
+                        RichText::new("尚未抓取虚拟机画面")
+                            .size(m.h3_size)
+                            .strong()
+                            .color(p.text_primary),
+                    )
+                    .selectable(true),
+                );
+                ui.add_space(4.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new("点击上方“抓取并 OCR”或“抓取画面”即可查看虚拟机桌面并点击交互。")
+                            .size(m.secondary_size)
+                            .color(p.text_secondary),
+                    )
+                    .selectable(true)
+                    .wrap(),
+                );
             }
+        });
 
-            if !self.preview_ocr_text.is_empty() {
-                ui.add_space(8.0);
+        if !self.preview_ocr_text.is_empty() {
+            ui.add_space(m.row_gap);
+            surface_card(ui, p, m, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("本地 OCR 识别结果（不可信数据）").strong());
-                    if ui.button("复制文本").clicked() {
-                        ui.ctx().copy_text(self.preview_ocr_text.clone());
-                        self.set_toast("已复制 OCR 结果", false);
-                    }
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new("本地 OCR 识别结果（不可信数据）")
+                                .size(m.h3_size)
+                                .strong()
+                                .color(p.text_primary),
+                        )
+                        .selectable(true),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if styled_button(ui, "复制文本", ButtonVariant::Secondary, p, m).clicked() {
+                            ui.ctx().copy_text(self.preview_ocr_text.clone());
+                            self.set_notice(StatusKind::Success, "已复制 OCR 结果");
+                        }
+                    });
                 });
+                ui.add_space(6.0);
                 ui.add(
                     egui::TextEdit::multiline(&mut self.preview_ocr_text)
                         .desired_rows(5)
                         .desired_width(ui.available_width()),
                 );
-            }
+            });
+        }
 
-            if control_enabled {
-                ui.add_space(8.0);
+        if control_enabled {
+            ui.add_space(m.row_gap);
+            surface_card(ui, p, m, |ui| {
                 egui::CollapsingHeader::new("快捷操控：输入文本 / PowerShell / 剪贴板 / UIA")
                     .default_open(false)
                     .show(ui, |ui| {
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.label("输入文本：");
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.quick_type_text)
-                                    .desired_width(260.0),
+                                    .desired_width(240.0),
                             );
-                            if ui.button("发送输入").clicked() && !self.quick_type_text.is_empty() {
+                            if styled_button(ui, "发送输入", ButtonVariant::Secondary, p, m)
+                                .clicked()
+                                && !self.quick_type_text.is_empty()
+                            {
                                 let t = self.quick_type_text.clone();
                                 self.trigger_act(vec![ControlStep::Type { text: t }], ctx);
                             }
-                            if ui.button("发送 Enter").clicked() {
+                            if styled_button(ui, "发送 Enter", ButtonVariant::Secondary, p, m)
+                                .clicked()
+                            {
                                 self.trigger_act(
                                     vec![ControlStep::Key {
                                         key: "enter".to_string(),
@@ -1410,41 +1814,42 @@ impl VmFerryApp {
                                 );
                             }
                         });
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
+                        ui.add_space(6.0);
+                        ui.horizontal_wrapped(|ui| {
                             ui.label("PowerShell：");
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.shell_cmd)
-                                    .desired_width(300.0)
+                                    .desired_width(280.0)
                                     .hint_text("在虚拟机内执行命令…"),
                             );
-                            if ui.button("执行").clicked() {
+                            if styled_button(ui, "执行", ButtonVariant::Primary, p, m).clicked() {
                                 self.trigger_shell(ctx);
                             }
                         });
                         if !self.shell_output.is_empty() {
+                            ui.add_space(6.0);
                             ui.add(
                                 egui::TextEdit::multiline(&mut self.shell_output)
                                     .desired_rows(4)
                                     .desired_width(ui.available_width()),
                             );
                         }
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
+                        ui.add_space(6.0);
+                        ui.horizontal_wrapped(|ui| {
                             ui.label("虚拟机剪贴板：");
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.clipboard_text)
-                                    .desired_width(240.0),
+                                    .desired_width(220.0),
                             );
-                            if ui.button("读取").clicked() {
+                            if styled_button(ui, "读取", ButtonVariant::Secondary, p, m).clicked() {
                                 self.trigger_clipboard_get(ctx);
                             }
-                            if ui.button("写入").clicked() {
+                            if styled_button(ui, "写入", ButtonVariant::Secondary, p, m).clicked() {
                                 self.trigger_clipboard_set(ctx);
                             }
                         });
                         if !self.uia_output.is_empty() {
-                            ui.add_space(4.0);
+                            ui.add_space(6.0);
                             ui.label("UIA 紧凑控件树：");
                             ui.add(
                                 egui::TextEdit::multiline(&mut self.uia_output)
@@ -1453,267 +1858,620 @@ impl VmFerryApp {
                             );
                         }
                     });
-            }
-        });
+            });
+        }
     }
 
-    fn render_settings(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        ui.heading("设置与关于");
-        ui.add_space(8.0);
+    fn render_settings_modal(
+        &mut self,
+        ctx: &egui::Context,
+        p: &Palette,
+        m: &DensityMetrics,
+    ) {
+        if !self.settings_open {
+            return;
+        }
+        let prog = if self.reduced_motion {
+            1.0
+        } else {
+            let elapsed = self.settings_opened_at.elapsed().as_secs_f32() / 0.16;
+            if elapsed < 1.0 {
+                ctx.request_repaint();
+            }
+            elapsed.clamp(0.0, 1.0)
+        };
 
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            // 1. 桌面端与系统托盘设置
-            egui::Frame::group(ui.style())
-                .inner_margin(Margin::same(14))
-                .show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    ui.label(RichText::new("桌面端、托盘与开机自启动").strong().size(15.0));
-                    ui.add_space(6.0);
-                    let mut gui_changed = false;
-                    ui.horizontal(|ui| {
-                        ui.label("界面主题：");
-                        if ui
-                            .selectable_label(self.settings.theme == "light", "浅色")
-                            .clicked()
-                        {
-                            self.settings.theme = "light".to_string();
-                            apply_theme(ctx, "light");
+        let mut open = self.settings_open;
+        let mut gui_changed = false;
+        let mut autostart_toggle: Option<bool> = None;
+        let mut host_save_draft: Option<HostConfig> = None;
+        let mut copy_mcp_port: Option<u16> = None;
+        let reduced_motion = self.reduced_motion;
+
+        centered_modal(
+            ctx,
+            "clear_settings_modal",
+            "设置",
+            Vec2::new(680.0, 560.0),
+            &mut open,
+            prog,
+            p,
+            m,
+            |ui| {
+                // 1. 外观设置
+                ui.add(
+                    egui::Label::new(
+                        RichText::new("外观与主题")
+                            .size(m.h3_size)
+                            .strong()
+                            .color(p.text_primary),
+                    )
+                    .selectable(true),
+                );
+                ui.add_space(8.0);
+
+                let mut theme_mode = ThemeMode::from_str(&self.settings.theme);
+                responsive_setting_row(
+                    ui,
+                    "界面主题",
+                    "支持浅色、深色与跟随 Windows 系统自动切换（联动标题栏）",
+                    240.0,
+                    p,
+                    m,
+                    |ui| {
+                        if segment_bar(
+                            ui,
+                            "set_theme_seg",
+                            &mut theme_mode,
+                            &[
+                                (ThemeMode::Light, "浅色"),
+                                (ThemeMode::Dark, "深色"),
+                                (ThemeMode::System, "跟随系统"),
+                            ],
+                            p,
+                            m,
+                        ) {
+                            self.settings.theme = theme_mode.as_str().to_string();
                             gui_changed = true;
                         }
-                        if ui
-                            .selectable_label(self.settings.theme == "dark", "深色")
-                            .clicked()
-                        {
-                            self.settings.theme = "dark".to_string();
-                            apply_theme(ctx, "dark");
+                    },
+                );
+                ui.add_space(m.row_gap);
+
+                let mut accent = AccentPreset::from_str(&self.settings.accent);
+                responsive_setting_row(
+                    ui,
+                    "品牌强调色",
+                    "用于主操作按钮、选中指示条与键盘焦点外描边",
+                    280.0,
+                    p,
+                    m,
+                    |ui| {
+                        if segment_bar(
+                            ui,
+                            "set_accent_seg",
+                            &mut accent,
+                            &[
+                                (AccentPreset::Blue, "澄明蓝"),
+                                (AccentPreset::Teal, "青瓷绿"),
+                                (AccentPreset::Indigo, "暮山紫"),
+                                (AccentPreset::Amber, "琥珀金"),
+                            ],
+                            p,
+                            m,
+                        ) {
+                            self.settings.accent = accent.as_str().to_string();
                             gui_changed = true;
                         }
-                    });
-                    if ui
-                        .checkbox(&mut self.settings.close_to_tray, "关闭主窗口时隐藏到系统托盘")
-                        .changed()
-                    {
-                        gui_changed = true;
-                    }
-                    if ui
-                        .checkbox(
+                    },
+                );
+                ui.add_space(m.row_gap);
+
+                let mut density = DensityMode::from_str(&self.settings.density);
+                responsive_setting_row(
+                    ui,
+                    "界面密度",
+                    "标准模式留白舒展，紧凑模式适合高密度列表",
+                    160.0,
+                    p,
+                    m,
+                    |ui| {
+                        if segment_bar(
+                            ui,
+                            "set_density_seg",
+                            &mut density,
+                            &[
+                                (DensityMode::Standard, "标准"),
+                                (DensityMode::Compact, "紧凑"),
+                            ],
+                            p,
+                            m,
+                        ) {
+                            self.settings.density = density.as_str().to_string();
+                            gui_changed = true;
+                        }
+                    },
+                );
+
+                ui.add_space(m.section_gap);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new("托盘、开机自启与本机 MCP")
+                            .size(m.h3_size)
+                            .strong()
+                            .color(p.text_primary),
+                    )
+                    .selectable(true),
+                );
+                ui.add_space(8.0);
+
+                responsive_setting_row(
+                    ui,
+                    "关闭主窗口时隐藏到系统托盘",
+                    "右键托盘图标选择「退出虚拟机摆渡车」或按 Ctrl+Q 可彻底退出",
+                    64.0,
+                    p,
+                    m,
+                    |ui| {
+                        if toggle_switch(
+                            ui,
+                            "sw_close_tray",
+                            &mut self.settings.close_to_tray,
+                            reduced_motion,
+                            p,
+                        ) {
+                            gui_changed = true;
+                        }
+                    },
+                );
+                ui.add_space(m.row_gap);
+
+                let mut auto = self.autostart_enabled;
+                responsive_setting_row(
+                    ui,
+                    "开机自启动",
+                    "在 Windows 启动文件夹添加/移除「虚拟机摆渡车.lnk」（不写注册表）",
+                    64.0,
+                    p,
+                    m,
+                    |ui| {
+                        if toggle_switch(ui, "sw_autostart", &mut auto, reduced_motion, p) {
+                            autostart_toggle = Some(auto);
+                        }
+                    },
+                );
+                ui.add_space(m.row_gap);
+
+                responsive_setting_row(
+                    ui,
+                    "开机自启动时默认隐藏到托盘",
+                    "为启动文件夹快捷方式附加 --hide 参数",
+                    64.0,
+                    p,
+                    m,
+                    |ui| {
+                        if toggle_switch(
+                            ui,
+                            "sw_start_min",
                             &mut self.settings.start_minimized,
-                            "开机自启动时默认隐藏到托盘（传入 --hide）",
-                        )
-                        .changed()
-                    {
-                        gui_changed = true;
-                        if self.autostart_enabled {
-                            let _ = startup::set_enabled(true, self.settings.start_minimized);
-                        }
-                    }
-                    let mut auto = self.autostart_enabled;
-                    if ui
-                        .checkbox(
-                            &mut auto,
-                            "开机自启动（在 Windows 启动文件夹添加/移除 虚拟机摆渡车.lnk，不写注册表）",
-                        )
-                        .changed()
-                    {
-                        match startup::set_enabled(auto, self.settings.start_minimized) {
-                            Ok(()) => {
-                                self.autostart_enabled = startup::is_enabled();
-                                self.set_toast(
-                                    if self.autostart_enabled {
-                                        "已开启开机自启动（已写入启动文件夹快捷方式）"
-                                    } else {
-                                        "已关闭开机自启动（已移除启动文件夹快捷方式）"
-                                    },
-                                    false,
-                                );
+                            reduced_motion,
+                            p,
+                        ) {
+                            gui_changed = true;
+                            if self.autostart_enabled {
+                                let _ = startup::set_enabled(true, self.settings.start_minimized);
                             }
-                            Err(e) => self.set_toast(e, true),
                         }
-                    }
-                    ui.horizontal(|ui| {
-                        ui.label("下载列表自动刷新间隔（秒，0 为关闭）：");
+                    },
+                );
+                ui.add_space(m.row_gap);
+
+                responsive_setting_row(
+                    ui,
+                    "下载列表自动刷新间隔（秒）",
+                    "仅在虚拟机已连接时生效，设为 0 关闭自动刷新",
+                    110.0,
+                    p,
+                    m,
+                    |ui| {
                         if ui
-                            .add(egui::DragValue::new(&mut self.settings.auto_refresh_secs).range(0..=300))
+                            .add(
+                                egui::DragValue::new(&mut self.settings.auto_refresh_secs)
+                                    .range(0..=300),
+                            )
                             .changed()
                         {
                             gui_changed = true;
                         }
-                    });
-                    ui.horizontal(|ui| {
-                        let port = self
-                            .shared
-                            .mcp_port
-                            .lock()
-                            .ok()
-                            .and_then(|g| *g)
-                            .unwrap_or(self.settings.mcp_port);
-                        ui.label(format!("本机 Streamable HTTP MCP：http://127.0.0.1:{port}/mcp"));
-                        if ui.button("复制 MCP 接入配置").clicked() {
-                            let snippet = format!(
-                                "{{\n  \"mcpServers\": {{\n    \"vmferry-gui\": {{\n      \"url\": \"http://127.0.0.1:{port}/mcp\"\n    }}\n  }}\n}}"
-                            );
-                            ui.ctx().copy_text(snippet);
-                            self.set_toast("已复制本机 MCP 配置 JSON", false);
-                        }
-                    });
-                    if gui_changed {
-                        match save_settings_atomic(&self.shared.settings_path, &self.settings) {
-                            Ok(()) => {
-                                if let Ok(mut g) = self.shared.settings.lock() {
-                                    *g = self.settings.clone();
-                                }
-                                self.set_toast("桌面端设置已保存", false);
-                            }
-                            Err(e) => self.set_toast(e, true),
-                        }
-                    }
-                });
+                    },
+                );
+                ui.add_space(m.row_gap);
 
-            ui.add_space(10.0);
-            // 2. host.toml 宿主机与 OCR 设置
-            if let Some(mut draft) = self.config_draft.clone() {
-                let mut save_clicked = false;
-                egui::Frame::group(ui.style())
-                    .inner_margin(Margin::same(14))
-                    .show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        ui.label(RichText::new("宿主机与 OCR 配置（host.toml）").strong().size(15.0));
-                        ui.add_space(6.0);
-                        egui::Grid::new("host_cfg_grid")
-                            .num_columns(2)
-                            .spacing([14.0, 6.0])
-                            .show(ui, |ui| {
-                                ui.label("虚拟机地址");
-                                ui.add(egui::TextEdit::singleline(&mut draft.guest_addr).desired_width(300.0));
-                                ui.end_row();
-                                ui.label("宿主机收件箱");
-                                ui.add(egui::TextEdit::singleline(&mut draft.inbox_dir).desired_width(300.0));
-                                ui.end_row();
-                                ui.label("本地 OCR 开关");
-                                ui.checkbox(&mut draft.ocr.enabled, "启用本地 OCR");
-                                ui.end_row();
-                                ui.label("OCR 程序路径");
+                let port = self
+                    .shared
+                    .mcp_port
+                    .lock()
+                    .ok()
+                    .and_then(|g| *g)
+                    .unwrap_or(self.settings.mcp_port);
+                responsive_setting_row(
+                    ui,
+                    "本机 Streamable HTTP MCP",
+                    &format!("http://127.0.0.1:{port}/mcp（仅绑定本机回环）"),
+                    150.0,
+                    p,
+                    m,
+                    |ui| {
+                        if styled_button(ui, "复制 MCP 配置", ButtonVariant::Secondary, p, m)
+                            .clicked()
+                        {
+                            copy_mcp_port = Some(port);
+                        }
+                    },
+                );
+
+                // 2. host.toml 宿主机与 OCR 配置
+                if let Some(mut draft) = self.config_draft.clone() {
+                    ui.add_space(m.section_gap);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new("宿主机与 OCR 配置（host.toml）")
+                                .size(m.h3_size)
+                                .strong()
+                                .color(p.text_primary),
+                        )
+                        .selectable(true),
+                    );
+                    ui.add_space(8.0);
+
+                    egui::Grid::new("modal_host_cfg_grid")
+                        .num_columns(2)
+                        .spacing([14.0, 8.0])
+                        .show(ui, |ui| {
+                            ui.label("虚拟机地址");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut draft.guest_addr)
+                                    .desired_width(300.0),
+                            );
+                            ui.end_row();
+
+                            ui.label("宿主机收件箱");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut draft.inbox_dir)
+                                    .desired_width(300.0),
+                            );
+                            ui.end_row();
+
+                            ui.label("本地 OCR");
+                            ui.checkbox(&mut draft.ocr.enabled, "启用本地强制 OCR");
+                            ui.end_row();
+
+                            ui.label("OCR 程序路径");
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut draft.ocr.program)
+                                        .desired_width(230.0),
+                                );
+                                if styled_button(ui, "浏览…", ButtonVariant::Secondary, p, m)
+                                    .clicked()
+                                {
+                                    if let Some(path) = rfd::FileDialog::new()
+                                        .add_filter("可执行文件", &["exe"])
+                                        .pick_file()
+                                    {
+                                        draft.ocr.program = path.to_string_lossy().into_owned();
+                                    }
+                                }
+                            });
+                            ui.end_row();
+
+                            ui.label("OCR 语言模型");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut draft.ocr.language)
+                                    .desired_width(140.0),
+                            );
+                            ui.end_row();
+
+                            ui.label("Token 优化");
+                            ui.vertical(|ui| {
+                                ui.checkbox(
+                                    &mut draft.ocr.omit_image,
+                                    "执行 OCR 时默认省略 PNG（零图 Token）",
+                                );
+                                ui.checkbox(
+                                    &mut draft.ocr.auto_on_observe,
+                                    "observe / capture 自动执行本地 OCR",
+                                );
                                 ui.horizontal(|ui| {
-                                    ui.add(egui::TextEdit::singleline(&mut draft.ocr.program).desired_width(240.0));
-                                    if ui.button("浏览…").clicked() {
-                                        if let Some(p) = rfd::FileDialog::new()
-                                            .add_filter("可执行文件", &["exe"])
-                                            .pick_file()
-                                        {
-                                            draft.ocr.program = p.to_string_lossy().into_owned();
-                                        }
+                                    ui.label("输出格式：");
+                                    let mut fmt_boxes = draft.ocr.output_format == "boxes";
+                                    if segment_bar(
+                                        ui,
+                                        "ocr_fmt_seg",
+                                        &mut fmt_boxes,
+                                        &[(false, "纯文本"), (true, "带点击坐标")],
+                                        p,
+                                        m,
+                                    ) {
+                                        draft.ocr.output_format = if fmt_boxes {
+                                            "boxes".to_string()
+                                        } else {
+                                            "text".to_string()
+                                        };
                                     }
                                 });
-                                ui.end_row();
-                                ui.label("OCR 语言模型");
-                                ui.add(egui::TextEdit::singleline(&mut draft.ocr.language).desired_width(140.0));
-                                ui.end_row();
-                                ui.label("OCR Token 优化");
-                                ui.vertical(|ui| {
-                                    ui.checkbox(&mut draft.ocr.omit_image, "执行 OCR 时默认省略 PNG（零图 Token）");
-                                    ui.checkbox(&mut draft.ocr.auto_on_observe, "observe / capture 自动执行本地 OCR");
-                                    ui.horizontal(|ui| {
-                                        ui.label("输出格式：");
-                                        ui.selectable_value(&mut draft.ocr.output_format, "text".to_string(), "纯文本 (text)");
-                                        ui.selectable_value(&mut draft.ocr.output_format, "boxes".to_string(), "带点击坐标 (boxes)");
-                                    });
-                                });
-                                ui.end_row();
-                                ui.label("虚拟机桌面控制");
-                                ui.checkbox(&mut draft.control.enabled, "允许桌面观察、鼠键、UIA、Shell 与剪贴板");
-                                ui.end_row();
                             });
-                        ui.add_space(8.0);
-                        if ui.button("保存 host.toml 配置").clicked() {
-                            save_clicked = true;
-                        }
-                    });
-                self.config_draft = Some(draft.clone());
-                if save_clicked {
-                    let res = match self.shared.session.lock() {
-                        Ok(mut g) => match g.as_mut() {
-                            Some(sess) => sess.save_full_config(draft).map_err(|e| e.display_zh()),
-                            None => Err("会话未加载".to_string()),
-                        },
-                        Err(_) => Err("会话锁异常".to_string()),
-                    };
-                    match res {
-                        Ok(()) => self.set_toast("已保存并应用 host.toml 配置", false),
-                        Err(e) => self.set_toast(format!("保存配置失败：{e}"), true),
-                    }
-                }
-            }
+                            ui.end_row();
 
-            ui.add_space(10.0);
-            // 3. 关于
-            egui::Frame::group(ui.style())
-                .inner_margin(Margin::same(14))
-                .show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    ui.label(RichText::new(format!("关于 {APP_NAME_ZH}")).strong().size(15.0));
-                    ui.label(format!("版本：{VERSION}（Rust + egui / eframe + OpenGL glow）"));
-                    ui.label("面向 Windows 宿主机与虚拟机之间的单向安全摆渡、下载完工监控、本地强制 OCR 识别与桌面控制。");
-                });
-        });
+                            ui.label("虚拟机控制");
+                            ui.checkbox(
+                                &mut draft.control.enabled,
+                                "允许桌面观察、鼠键、UIA、Shell 与剪贴板",
+                            );
+                            ui.end_row();
+                        });
+                    ui.add_space(10.0);
+                    if styled_button(ui, "保存 host.toml 配置", ButtonVariant::Primary, p, m)
+                        .clicked()
+                    {
+                        host_save_draft = Some(draft.clone());
+                    }
+                    self.config_draft = Some(draft);
+                }
+            },
+        );
+
+        self.settings_open = open;
+
+        if let Some(port) = copy_mcp_port {
+            let snippet = format!(
+                "{{\n  \"mcpServers\": {{\n    \"vmferry-gui\": {{\n      \"url\": \"http://127.0.0.1:{port}/mcp\"\n    }}\n  }}\n}}"
+            );
+            ctx.copy_text(snippet);
+            self.set_notice(StatusKind::Success, "已复制本机 MCP 配置 JSON");
+        }
+        if let Some(enable) = autostart_toggle {
+            match startup::set_enabled(enable, self.settings.start_minimized) {
+                Ok(()) => {
+                    self.autostart_enabled = startup::is_enabled();
+                    self.set_notice(
+                        StatusKind::Success,
+                        if self.autostart_enabled {
+                            "已开启开机自启动（已写入启动文件夹快捷方式）"
+                        } else {
+                            "已关闭开机自启动（已移除启动文件夹快捷方式）"
+                        },
+                    );
+                }
+                Err(e) => self.set_notice(StatusKind::Danger, e),
+            }
+        }
+        if gui_changed {
+            self.persist_gui_settings();
+        }
+        if let Some(draft) = host_save_draft {
+            let res = match self.shared.session.try_lock() {
+                Ok(mut g) => match g.as_mut() {
+                    Some(sess) => sess.save_full_config(draft).map_err(|e| e.display_zh()),
+                    None => Err("会话未加载".to_string()),
+                },
+                Err(_) => Err("后台网络操作进行中，请稍后再保存配置".to_string()),
+            };
+            match res {
+                Ok(()) => self.set_notice(StatusKind::Success, "已保存并应用 host.toml 配置"),
+                Err(e) => self.set_notice(StatusKind::Danger, format!("保存配置失败：{e}")),
+            }
+        }
     }
 
-    fn render_modals(&mut self, ctx: &egui::Context) {
-        // 删除确认弹窗
+    fn render_about_modal(&mut self, ctx: &egui::Context, p: &Palette, m: &DensityMetrics) {
+        if !self.about_open {
+            return;
+        }
+        let prog = if self.reduced_motion {
+            1.0
+        } else {
+            let elapsed = self.about_opened_at.elapsed().as_secs_f32() / 0.16;
+            if elapsed < 1.0 {
+                ctx.request_repaint();
+            }
+            elapsed.clamp(0.0, 1.0)
+        };
+        let mut open = self.about_open;
+        let dpi_pct = (ctx.pixels_per_point() * 100.0).round() as u32;
+        let mcp_text = match self.shared.mcp_port.lock().ok().and_then(|g| *g) {
+            Some(port) => format!("http://127.0.0.1:{port}/mcp"),
+            None => "未启用".to_string(),
+        };
+
+        centered_modal(
+            ctx,
+            "clear_about_modal",
+            &format!("关于 {APP_NAME_ZH}"),
+            Vec2::new(480.0, 320.0),
+            &mut open,
+            prog,
+            p,
+            m,
+            |ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!("{APP_NAME_ZH}（VmFerry）"))
+                            .size(m.h3_size)
+                            .strong()
+                            .color(p.text_primary),
+                    )
+                    .selectable(true),
+                );
+                ui.add_space(6.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new("面向 Windows 宿主机与虚拟机之间的单向安全摆渡、下载完工监控、本地强制 OCR 识别与桌面控制工具。")
+                            .size(m.body_size)
+                            .color(p.text_secondary),
+                    )
+                    .selectable(true)
+                    .wrap(),
+                );
+                ui.add_space(14.0);
+                egui::Grid::new("about_info_grid")
+                    .num_columns(2)
+                    .spacing([16.0, 6.0])
+                    .show(ui, |ui| {
+                        let row = |ui: &mut egui::Ui, k: &str, v: &str| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(k)
+                                        .size(m.secondary_size)
+                                        .color(p.text_secondary),
+                                )
+                                .selectable(true),
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(v)
+                                        .monospace()
+                                        .size(m.secondary_size)
+                                        .color(p.text_primary),
+                                )
+                                .selectable(true),
+                            );
+                            ui.end_row();
+                        };
+                        row(ui, "版本", VERSION);
+                        row(ui, "渲染后端", "Rust + egui / eframe (OpenGL glow)");
+                        row(ui, "当前缩放 DPI", &format!("{dpi_pct}% (PerMonitorV2)"));
+                        row(ui, "本机 MCP", &mcp_text);
+                    });
+            },
+        );
+        self.about_open = open;
+    }
+
+    fn render_action_modals(&mut self, ctx: &egui::Context, p: &Palette, m: &DensityMetrics) {
+        // 1. 删除二次确认弹窗
         if let Some(target_id) = self.pending_delete_id.clone() {
-            egui::Window::new("确认删除虚拟机原文件")
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-                .show(ctx, |ui| {
-                    ui.label(format!("确定通知虚拟机删除已完工的原文件 {target_id} 吗？"));
-                    ui.label(RichText::new("此操作不可逆，但宿主机收件箱中的已拉取副本不受影响。").small().weak());
-                    ui.add_space(10.0);
-                    ui.horizontal(|ui| {
-                        if ui.button("确认删除").clicked() {
-                            self.pending_delete_id = None;
-                            self.trigger_delete(target_id, ctx);
+            let prog = if self.reduced_motion {
+                1.0
+            } else {
+                let elapsed = self.delete_opened_at.elapsed().as_secs_f32() / 0.16;
+                if elapsed < 1.0 {
+                    ctx.request_repaint();
+                }
+                elapsed.clamp(0.0, 1.0)
+            };
+            let mut open = true;
+            let mut confirm = false;
+            let mut cancel = false;
+            centered_modal(
+                ctx,
+                "clear_delete_modal",
+                "确认删除虚拟机原文件",
+                Vec2::new(440.0, 220.0),
+                &mut open,
+                prog,
+                p,
+                m,
+                |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("确定通知虚拟机删除已完工的原文件 {target_id} 吗？"))
+                                .size(m.body_size)
+                                .color(p.text_primary),
+                        )
+                        .selectable(true)
+                        .wrap(),
+                    );
+                    ui.add_space(6.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new("此操作不可逆，但宿主机收件箱中的已拉取副本不受影响。")
+                                .size(m.secondary_size)
+                                .color(p.text_secondary),
+                        )
+                        .selectable(true)
+                        .wrap(),
+                    );
+                    ui.add_space(16.0);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if styled_button(ui, "确认删除", ButtonVariant::Danger, p, m).clicked() {
+                            confirm = true;
                         }
-                        if ui.button("取消").clicked() {
-                            self.pending_delete_id = None;
+                        if styled_button(ui, "取消", ButtonVariant::Secondary, p, m).clicked() {
+                            cancel = true;
                         }
                     });
-                });
+                },
+            );
+            if confirm {
+                self.pending_delete_id = None;
+                self.trigger_delete(target_id, ctx);
+            } else if cancel || !open {
+                self.pending_delete_id = None;
+            }
         }
 
-        // 新建配置向导弹窗
+        // 2. 新建配置向导弹窗
         if self.wizard.open {
+            let prog = if self.reduced_motion {
+                1.0
+            } else {
+                let elapsed = self.wizard.opened_at.elapsed().as_secs_f32() / 0.16;
+                if elapsed < 1.0 {
+                    ctx.request_repaint();
+                }
+                elapsed.clamp(0.0, 1.0)
+            };
             let mut open = self.wizard.open;
             let mut created_host_toml: Option<PathBuf> = None;
-            egui::Window::new("新建密钥与配置向导")
-                .open(&mut open)
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-                .show(ctx, |ui| {
+            centered_modal(
+                ctx,
+                "clear_wizard_modal",
+                "新建密钥与配置向导",
+                Vec2::new(520.0, 340.0),
+                &mut open,
+                prog,
+                p,
+                m,
+                |ui| {
                     egui::Grid::new("wizard_grid")
                         .num_columns(2)
-                        .spacing([12.0, 6.0])
+                        .spacing([12.0, 8.0])
                         .show(ui, |ui| {
                             ui.label("输出目录");
-                            ui.add(egui::TextEdit::singleline(&mut self.wizard.out_dir).desired_width(280.0));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.wizard.out_dir)
+                                    .desired_width(300.0),
+                            );
                             ui.end_row();
                             ui.label("虚拟机监听地址");
-                            ui.add(egui::TextEdit::singleline(&mut self.wizard.guest_addr).desired_width(280.0));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.wizard.guest_addr)
+                                    .desired_width(300.0),
+                            );
                             ui.end_row();
                             ui.label("虚拟机下载目录");
-                            ui.add(egui::TextEdit::singleline(&mut self.wizard.guest_download_dir).desired_width(280.0));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.wizard.guest_download_dir)
+                                    .desired_width(300.0),
+                            );
                             ui.end_row();
                             ui.label("宿主机 OCR 程序");
-                            ui.add(egui::TextEdit::singleline(&mut self.wizard.ocr_program).desired_width(280.0));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.wizard.ocr_program)
+                                    .desired_width(300.0),
+                            );
                             ui.end_row();
                         });
                     if !self.wizard.feedback.is_empty() {
-                        ui.add_space(6.0);
-                        ui.label(RichText::new(&self.wizard.feedback).color(Color32::from_rgb(209, 67, 67)));
+                        ui.add_space(8.0);
+                        status_banner(ui, StatusKind::Danger, &self.wizard.feedback, p, m);
                     }
-                    ui.add_space(10.0);
-                    ui.horizontal(|ui| {
-                        if ui.button("生成并加载配置").clicked() {
+                    ui.add_space(14.0);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if styled_button(ui, "生成并加载配置", ButtonVariant::Primary, p, m)
+                            .clicked()
+                        {
                             let out_dir = Path::new(self.wizard.out_dir.trim());
                             let ocr_opt = if self.wizard.ocr_program.trim().is_empty() {
                                 None
@@ -1726,16 +2484,13 @@ impl VmFerryApp {
                                 self.wizard.guest_download_dir.trim(),
                                 ocr_opt,
                             ) {
-                                Ok(summary) => {
-                                    created_host_toml = Some(summary.host_config);
-                                }
-                                Err(e) => {
-                                    self.wizard.feedback = e.display_zh();
-                                }
+                                Ok(summary) => created_host_toml = Some(summary.host_config),
+                                Err(e) => self.wizard.feedback = e.display_zh(),
                             }
                         }
                     });
-                });
+                },
+            );
             self.wizard.open = open;
             if let Some(host_toml) = created_host_toml {
                 self.wizard.open = false;
@@ -1747,15 +2502,16 @@ impl VmFerryApp {
 
 impl eframe::App for VmFerryApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if self.shared.main_hwnd.load(Ordering::SeqCst) == 0 {
-            if let Some(hwnd) = find_own_main_hwnd() {
-                self.shared.main_hwnd.store(hwnd, Ordering::SeqCst);
-            }
-        }
         self.drain_commands(ctx);
         self.drain_worker(ctx);
 
-        // 拦截关闭按钮：若启用关闭到托盘且非明确退出，隐藏窗口到托盘。
+        // Ctrl+Q 彻底退出（符合澄明规范唯一关闭入口原则）
+        if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Q)) {
+            self.shared.exit_requested.store(true, Ordering::SeqCst);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+
+        // 拦截右上角关闭按钮：启用关闭到托盘且非明确退出时隐藏到托盘
         if ctx.input(|i| i.viewport().close_requested()) {
             let exiting = self.shared.exit_requested.load(Ordering::SeqCst);
             if !exiting && self.settings.close_to_tray && self.shared.is_tray_registered() {
@@ -1765,115 +2521,176 @@ impl eframe::App for VmFerryApp {
             }
         }
 
-        // 下载页自动刷新
+        let (p, m) = self.current_palette_and_metrics();
+        self.sync_theme_if_needed(ctx, &p, &m);
+
+        // 下载页自动刷新（仅在虚拟机已连通且空闲时触发）
         if self.tab == GuiTab::Downloads
+            && self.ping_ok == Some(true)
             && self.settings.auto_refresh_secs > 0
             && self.config_draft.is_some()
             && self.busy_label.is_none()
-            && self.last_auto_refresh.elapsed()
-                >= Duration::from_secs(u64::from(self.settings.auto_refresh_secs))
         {
-            self.last_auto_refresh = Instant::now();
-            self.trigger_refresh_downloads(ctx);
+            let interval = Duration::from_secs(u64::from(self.settings.auto_refresh_secs));
+            let elapsed = self.last_auto_refresh.elapsed();
+            if elapsed >= interval {
+                self.last_auto_refresh = Instant::now();
+                self.trigger_refresh_downloads(ctx);
+            } else {
+                ctx.request_repaint_after(interval - elapsed);
+            }
         }
 
-        self.render_sidebar(ctx);
+        self.render_sidebar(ctx, &p, &m);
+        self.render_top_header(ctx, &p, &m);
+
+        // 切页动画进度（150ms 纵向微滑 ±14pt + 淡入，减少动画时为 0ms）
+        let page_t = if self.reduced_motion {
+            1.0
+        } else {
+            let t = self.last_tab_change.elapsed().as_secs_f32() / 0.15;
+            if t < 1.0 {
+                ctx.request_repaint();
+            }
+            ease_out_cubic(t.clamp(0.0, 1.0))
+        };
+        let slide_y = (1.0 - page_t) * 14.0 * self.tab_slide_dir;
 
         egui::CentralPanel::default()
-            .frame(egui::Frame::central_panel(&ctx.style()).inner_margin(Margin::same(16)))
+            .frame(
+                egui::Frame::new()
+                    .fill(p.bg_canvas)
+                    .stroke(Stroke::NONE)
+                    .shadow(Shadow::NONE)
+                    .inner_margin(Margin::same(m.page_pad)),
+            )
             .show(ctx, |ui| {
-                // 顶部状态/提示条
+                ui.multiply_opacity(page_t.clamp(0.05, 1.0));
+                if slide_y.abs() > 0.2 {
+                    ui.add_space(slide_y.max(0.0));
+                }
+
+                // 顶部单一反馈条（进行中优先，否则显示 6 秒内唯一语义通知）
                 if let Some(busy) = &self.busy_label {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(RichText::new(busy).small());
-                    });
-                    ui.add_space(4.0);
-                } else if let Some(toast) = &self.toast {
-                    if toast.created.elapsed() < Duration::from_secs(6) {
-                        let fill = if toast.is_error {
-                            Color32::from_rgb(253, 236, 234)
-                        } else {
-                            Color32::from_rgb(232, 246, 243)
-                        };
-                        let stroke_color = if toast.is_error {
-                            Color32::from_rgb(209, 67, 67)
-                        } else {
-                            Color32::from_rgb(13, 115, 119)
-                        };
-                        egui::Frame::new()
-                            .fill(fill)
-                            .stroke(Stroke::new(1.0, stroke_color))
-                            .corner_radius(6.0)
-                            .inner_margin(Margin::symmetric(10, 6))
-                            .show(ui, |ui| {
-                                ui.set_min_width(ui.available_width());
-                                ui.label(RichText::new(&toast.text).color(Color32::from_rgb(25, 30, 35)));
+                    egui::Frame::new()
+                        .fill(p.status_info_bg)
+                        .stroke(Stroke::new(1.0, p.status_info_border))
+                        .corner_radius(RADIUS_ITEM)
+                        .inner_margin(Margin::symmetric(12, 8))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(busy)
+                                            .size(m.secondary_size)
+                                            .color(p.status_info),
+                                    )
+                                    .selectable(true),
+                                );
                             });
-                        ui.add_space(6.0);
+                        });
+                    ui.add_space(m.row_gap);
+                    ctx.request_repaint_after(Duration::from_millis(160));
+                } else if let Some(notice) = &self.notice {
+                    let elapsed = notice.created.elapsed();
+                    let ttl = Duration::from_secs(6);
+                    if elapsed < ttl {
+                        status_banner(ui, notice.kind, &notice.text, &p, &m);
+                        ui.add_space(m.row_gap);
+                        ctx.request_repaint_after(ttl - elapsed);
                     }
                 }
 
-                match self.tab {
-                    GuiTab::Overview => self.render_overview(ui, ctx),
-                    GuiTab::Downloads => self.render_downloads(ui, ctx),
-                    GuiTab::Inbox => self.render_inbox(ui),
-                    GuiTab::VmPreview => self.render_vm_preview(ui, ctx),
-                    GuiTab::Settings => self.render_settings(ui, ctx),
-                }
+                egui::ScrollArea::vertical()
+                    .id_salt(("main_page_scroll", self.tab.id()))
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        match self.tab {
+                            GuiTab::Overview | GuiTab::Settings => {
+                                self.render_overview(ui, ctx, &p, &m);
+                            }
+                            GuiTab::Downloads => self.render_downloads(ui, ctx, &p, &m),
+                            GuiTab::Inbox => self.render_inbox(ui, &p, &m),
+                            GuiTab::VmPreview => self.render_vm_preview(ui, ctx, &p, &m),
+                        }
+                    });
             });
 
-        self.render_modals(ctx);
-        ctx.request_repaint_after(Duration::from_millis(500));
+        self.render_settings_modal(ctx, &p, &m);
+        self.render_about_modal(ctx, &p, &m);
+        self.render_action_modals(ctx, &p, &m);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if let Some(mut mcp) = self.mcp.take() {
+            mcp.shutdown();
+        }
+        if let Some(mut tray) = self.tray.take() {
+            tray.shutdown();
+        }
     }
 }
 
-fn find_own_main_hwnd() -> Option<usize> {
-    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
-    };
+struct SingleInstanceGuard(windows_sys::Win32::Foundation::HANDLE);
 
-    struct Ctx {
-        pid: u32,
-        found: usize,
-    }
-    unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        let ctx = &mut *(lparam as *mut Ctx);
-        if IsWindowVisible(hwnd) == 0 {
-            return 1;
-        }
-        let mut p: u32 = 0;
-        GetWindowThreadProcessId(hwnd, &mut p);
-        if p != ctx.pid {
-            return 1;
-        }
-        let mut buf = [0u16; 128];
-        let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
-        if len > 0 {
-            let title = String::from_utf16_lossy(&buf[..len as usize]);
-            if title == APP_NAME_ZH {
-                ctx.found = hwnd as usize;
-                return 0;
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(self.0);
             }
         }
-        1
     }
-    let mut ctx = Ctx {
-        pid: std::process::id(),
-        found: 0,
-    };
+}
+
+fn acquire_single_instance_or_activate() -> Option<SingleInstanceGuard> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+    use windows_sys::Win32::System::Threading::CreateMutexW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW};
+
+    let base = std::env::var("VMFERRY_GUI_MUTEX_NAME")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| "VmFerryGuiSingleInstance".to_string());
+    let mutex_name: Vec<u16> = std::ffi::OsStr::new(&format!("Local\\{base}"))
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
     unsafe {
-        EnumWindows(Some(cb), &mut ctx as *mut Ctx as LPARAM);
-    }
-    if ctx.found != 0 {
-        Some(ctx.found)
-    } else {
-        None
+        let handle = CreateMutexW(std::ptr::null(), 1, mutex_name.as_ptr());
+        if handle.is_null() {
+            return Some(SingleInstanceGuard(std::ptr::null_mut()));
+        }
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            let class_name: Vec<u16> = std::ffi::OsStr::new(tray::TRAY_WINDOW_CLASS)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let existing = FindWindowW(class_name.as_ptr(), class_name.as_ptr());
+            if !existing.is_null() {
+                PostMessageW(existing, tray::WM_TRAY_SHOW, 0, 0);
+            }
+            windows_sys::Win32::Foundation::CloseHandle(handle);
+            return None;
+        }
+        Some(SingleInstanceGuard(handle))
     }
 }
 
 pub fn run_app(opts: LaunchOptions) -> Result<(), String> {
+    let _single_instance = if !opts.no_tray && opts.settings_path.is_none() {
+        match acquire_single_instance_or_activate() {
+            Some(guard) => Some(guard),
+            None => return Ok(()),
+        }
+    } else {
+        None
+    };
+
     let settings_path = opts.settings_path.unwrap_or_else(default_settings_path);
     let mut settings = load_settings(&settings_path).unwrap_or_default();
     if let Some(port) = opts.mcp_port {
@@ -1919,7 +2736,7 @@ pub fn run_app(opts: LaunchOptions) -> Result<(), String> {
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(APP_NAME_ZH)
-        .with_inner_size([1020.0, 680.0])
+        .with_inner_size([1080.0, 700.0])
         .with_min_inner_size([820.0, 540.0])
         .with_visible(initial_visible);
     if let Some(icon) = load_window_icon() {
@@ -1927,14 +2744,25 @@ pub fn run_app(opts: LaunchOptions) -> Result<(), String> {
     }
 
     let native_options = eframe::NativeOptions {
+        renderer: eframe::Renderer::Glow,
         viewport,
         ..Default::default()
     };
 
-    eframe::run_native(
+    let shared_for_loop = Arc::clone(&shared);
+    event_loop::run(
         APP_NAME_ZH,
         native_options,
-        Box::new(move |cc| Ok(Box::new(VmFerryApp::new(cc, shared, cmd_rx, tray_handle, mcp_handle)))),
+        shared_for_loop,
+        Box::new(move |cc| {
+            Ok(Box::new(VmFerryApp::new(
+                cc,
+                shared,
+                cmd_rx,
+                tray_handle,
+                mcp_handle,
+            )))
+        }),
     )
     .map_err(|e| format!("启动桌面界面失败：{e}"))
 }

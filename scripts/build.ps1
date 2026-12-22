@@ -107,6 +107,7 @@ try {
     $copies = @(
         @{ Source = (Join-Path $releaseDir 'vmferry-host.exe'); Relative = 'vmferry-host.exe' },
         @{ Source = (Join-Path $releaseDir 'vmferry-guest.exe'); Relative = 'vmferry-guest.exe' },
+        @{ Source = (Join-Path $releaseDir 'vmferry-gui.exe'); Relative = 'vmferry-gui.exe' },
         @{ Source = (Join-Path $projectRoot 'README.md'); Relative = 'README.md' }
     )
     foreach ($script in @('build.ps1', 'host-firewall.ps1', 'guest-autostart.ps1')) {

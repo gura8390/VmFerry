@@ -14,6 +14,14 @@ fn default_theme() -> String {
     "light".to_string()
 }
 
+fn default_accent() -> String {
+    "blue".to_string()
+}
+
+fn default_density() -> String {
+    "standard".to_string()
+}
+
 fn default_true() -> bool {
     true
 }
@@ -32,6 +40,10 @@ pub struct GuiSettings {
     pub host_config_path: String,
     #[serde(default = "default_theme")]
     pub theme: String,
+    #[serde(default = "default_accent")]
+    pub accent: String,
+    #[serde(default = "default_density")]
+    pub density: String,
     #[serde(default = "default_true")]
     pub close_to_tray: bool,
     #[serde(default)]
@@ -49,6 +61,8 @@ impl Default for GuiSettings {
         Self {
             host_config_path: String::new(),
             theme: default_theme(),
+            accent: default_accent(),
+            density: default_density(),
             close_to_tray: true,
             start_minimized: false,
             auto_refresh_secs: default_auto_refresh(),
@@ -60,8 +74,14 @@ impl Default for GuiSettings {
 
 impl GuiSettings {
     pub fn validate(&self) -> Result<(), String> {
-        if !matches!(self.theme.as_str(), "light" | "dark") {
-            return Err("主题只允许 light（浅色）或 dark（深色）".to_string());
+        if !matches!(self.theme.as_str(), "light" | "dark" | "system") {
+            return Err("主题只允许 light（浅色）、dark（深色）或 system（跟随系统）".to_string());
+        }
+        if !matches!(self.accent.as_str(), "blue" | "teal" | "indigo" | "amber") {
+            return Err("强调色只允许 blue / teal / indigo / amber".to_string());
+        }
+        if !matches!(self.density.as_str(), "standard" | "compact") {
+            return Err("界面密度只允许 standard（标准）或 compact（紧凑）".to_string());
         }
         if self.auto_refresh_secs > 300 {
             return Err("自动刷新间隔须在 0 到 300 秒之间".to_string());

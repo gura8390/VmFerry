@@ -28,6 +28,7 @@ hex = "0.4"
 image = { version = "0.25", default-features = false, features = ["ico", "png"] }
 png = "0.17"
 rand = "0.8"
+raw-window-handle = "0.6"
 rfd = { version = "0.15", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -35,6 +36,7 @@ sha2 = "0.10"
 snow = { version = "0.9", default-features = false, features = ["default-resolver"] }
 tiny_http = "0.12"
 toml = "0.8"
+winit = "0.30"
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_System_Com",
@@ -43,6 +45,7 @@ windows = { version = "0.62", features = [
 ] }
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
+    "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_Storage_FileSystem",
@@ -57,6 +60,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_Ole",
     "Win32_System_Com",
     "Win32_System_Pipes",
+    "Win32_System_Registry",
     "Win32_System_Variant",
     "Win32_System_Threading",
     "Win32_UI_HiDpi",

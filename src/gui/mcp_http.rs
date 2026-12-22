@@ -67,7 +67,9 @@ pub fn gui_tool_definitions() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "theme": {"type": "string", "enum": ["light", "dark"], "description": "可选：界面主题"},
+                    "theme": {"type": "string", "enum": ["light", "dark", "system"], "description": "可选：界面主题（浅色/深色/跟随系统）"},
+                    "accent": {"type": "string", "enum": ["blue", "teal", "indigo", "amber"], "description": "可选：品牌强调色"},
+                    "density": {"type": "string", "enum": ["standard", "compact"], "description": "可选：界面密度"},
                     "close_to_tray": {"type": "boolean", "description": "可选：关闭主窗时隐藏到系统托盘"},
                     "start_minimized": {"type": "boolean", "description": "可选：登录自启动时默认隐藏到托盘"},
                     "autostart": {"type": "boolean", "description": "可选：启用或移除 Windows 启动文件夹自启快捷方式"},
@@ -310,6 +312,8 @@ fn handle_gui_tool(shared: &Arc<SharedGuiState>, name: &str, args: &Value) -> Va
                 "session_loaded": session_loaded,
                 "host_config_path": settings.host_config_path,
                 "theme": settings.theme,
+                "accent": settings.accent,
+                "density": settings.density,
                 "close_to_tray": settings.close_to_tray,
                 "start_minimized": settings.start_minimized,
                 "auto_refresh_secs": settings.auto_refresh_secs,
@@ -362,6 +366,14 @@ fn handle_gui_tool(shared: &Arc<SharedGuiState>, name: &str, args: &Value) -> Va
                 next.theme = theme.to_string();
                 changed = true;
             }
+            if let Some(accent) = args.get("accent").and_then(|v| v.as_str()) {
+                next.accent = accent.to_string();
+                changed = true;
+            }
+            if let Some(density) = args.get("density").and_then(|v| v.as_str()) {
+                next.density = density.to_string();
+                changed = true;
+            }
             if let Some(v) = args.get("close_to_tray").and_then(|v| v.as_bool()) {
                 next.close_to_tray = v;
                 changed = true;
@@ -393,6 +405,8 @@ fn handle_gui_tool(shared: &Arc<SharedGuiState>, name: &str, args: &Value) -> Va
                 "ok": true,
                 "updated": changed,
                 "theme": next.theme,
+                "accent": next.accent,
+                "density": next.density,
                 "close_to_tray": next.close_to_tray,
                 "start_minimized": next.start_minimized,
                 "auto_refresh_secs": next.auto_refresh_secs,
